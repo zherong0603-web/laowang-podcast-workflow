@@ -1,0 +1,22 @@
+# Public source export. Runtime files are ignored unless explicitly allowed.
+*
+!*/
+!.gitignore
+!README.md
+!docs/workflow.md
+!schema.sql
+!podcast_config.json
+!media/tools/podcast_daily.py
+!media/tools/qwen_owner_audition.py
+!media/tools/podcast_alert.py
+!media/tools/podcast_watch.py
+!media/tools/podcast_desktop_sentinel.py
+!media/tools/notification_probe.swift
+!media/tools/test_podcast_daily.py
+!media/tools/test_podcast_alert.py
+!media/tools/test_podcast_watch.py
+!media/tools/test_podcast_desktop_sentinel.py
+!media/templates/macos/Info.plist
+!media/templates/macos/evening-watch.plist.in
+!docs/alerts.md
+!media/templates/feishu/evening-watch.json

@@ -1,0 +1,162 @@
+{
+  "client_token": "{{CLIENT_TOKEN}}",
+  "title": "{{PROGRAM_TITLE}} 次晨预约回执检查",
+  "steps": [
+    {
+      "id": "check_time",
+      "type": "TimerTrigger",
+      "title": "北京时间每天21:20",
+      "next": "read_stamp",
+      "data": {
+        "rule": "DAILY",
+        "start_time": "{{FIRST_DATE_YYYY_MM_DD}} 21:20",
+        "is_never_end": true
+      }
+    },
+    {
+      "id": "read_stamp",
+      "type": "FindRecordAction",
+      "title": "查本晚21点实核凭据",
+      "next": "route_result",
+      "data": {
+        "table_name": "{{TABLE_NAME}}",
+        "field_names": [
+          "{{EDITION_FIELD}}",
+          "{{CHECK_DATE_FIELD}}"
+        ],
+        "should_proceed_when_no_results": true,
+        "filter_info": {
+          "conjunction": "and",
+          "conditions": [
+            {
+              "field_name": "{{CHECK_DATE_FIELD}}",
+              "operator": "is",
+              "value": [
+                {
+                  "value_type": "date",
+                  "value": "today"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "route_result",
+      "type": "IfElseBranch",
+      "title": "缺当晚回执",
+      "next": null,
+      "children": {
+        "links": [
+          {
+            "kind": "if_true",
+            "to": "notify_operator",
+            "label": "无回执"
+          },
+          {
+            "kind": "if_false",
+            "to": "end_check",
+            "label": "有回执"
+          }
+        ]
+      },
+      "data": {
+        "condition": {
+          "conjunction": "or",
+          "conditions": [
+            {
+              "conjunction": "and",
+              "conditions": [
+                {
+                  "left_value": {
+                    "value_type": "ref",
+                    "value": "$.read_stamp.recordNum"
+                  },
+                  "operator": "is",
+                  "right_value": [
+                    {
+                      "value_type": "number",
+                      "value": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "notify_operator",
+      "type": "LarkMessageAction",
+      "title": "私信节目负责人",
+      "next": null,
+      "data": {
+        "receiver": [
+          {
+            "value_type": "user",
+            "value": {
+              "id": "{{RECIPIENT_OPEN_ID}}",
+              "name": "{{RECIPIENT_DISPLAY_NAME}}"
+            }
+          }
+        ],
+        "send_to_everyone": false,
+        "title": [
+          {
+            "value_type": "text",
+            "value": "《{{PROGRAM_TITLE}}》次晨 07:00 预约待核"
+          }
+        ],
+        "content": [
+          {
+            "value_type": "text",
+            "value": "截至今晚 21:20，原表没有今晚 21 点复核明早 07:00 预约的记录。素材可能尚未生成，也可能已经预约但没有回填。请以小宇宙原单集保存时间为准。"
+          }
+        ],
+        "btn_list": [
+          {
+            "text": "查看原飞书表格",
+            "btn_action": "openLink",
+            "link": [
+              {
+                "value_type": "text",
+                "value": "{{REVIEW_BASE_URL}}"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "end_check",
+      "type": "FindRecordAction",
+      "title": "结束本次核查",
+      "next": null,
+      "data": {
+        "table_name": "{{TABLE_NAME}}",
+        "field_names": [
+          "{{EDITION_FIELD}}",
+          "{{CHECK_DATE_FIELD}}"
+        ],
+        "should_proceed_when_no_results": true,
+        "filter_info": {
+          "conjunction": "and",
+          "conditions": [
+            {
+              "field_name": "{{CHECK_DATE_FIELD}}",
+              "operator": "is",
+              "value": [
+                {
+                  "value_type": "date",
+                  "value": "today"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

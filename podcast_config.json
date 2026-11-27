@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "timezone": "Asia/Shanghai",
+  "voice": {
+    "model": "qwen-audio-3.1-tts-flash",
+    "display_name": "示例主播",
+    "id": "",
+    "api_base": "https://dashscope.aliyuncs.com/api/v1",
+    "credential_service": "",
+    "credential_account": ""
+  },
+  "review": {
+    "base_url": "",
+    "base_token": "",
+    "table_id": "",
+    "owner_display_name": ""
+  },
+  "destination": {
+    "program_id": "",
+    "program_title": "示例播客",
+    "platform": "xiaoyuzhou",
+    "cover_path": "",
+    "cover_sha256": ""
+  },
+  "publication_policy": {
+    "mode": "archive_after_quality",
+    "enabled": false,
+    "standing_authorization_file": "",
+    "standing_authorization_sha256": "",
+    "quote_sha256_by_type": {},
+    "creator_agreement_file": "",
+    "creator_agreement_file_sha256": "",
+    "creator_agreement_article_sha256": ""
+  },
+  "schedule": {
+    "prepare_hour": 15,
+    "prior_evening_scheduling": true,
+    "prior_day_scheduling_start_hour": 15
+  },
+  "notifications": {
+    "enabled": false,
+    "watch_start_date": "2099-01-01",
+    "feishu_identity": "bot",
+    "owner_open_id": "",
+    "feishu_chat_id": "",
+    "feishu_app_id": "",
+    "desktop": {
+      "backend": "osascript",
+      "sound": "Glass"
+    }
+  }
+}
