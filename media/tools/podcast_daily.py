@@ -611,15 +611,61 @@ def asr_once(job, audio, root, key):
     return receipt
 
 
+def scheduled_revision(job, root, remote_id, db, original_manifest=None):
+    """Authorize only offline work on a separate cut of this exact scheduled episode."""
+    identity = job['job']
+    day = identity['release_date']
+    daily = default_manifest(root, day)
+    directory = job['out']
+    if daily.parent.is_symlink() and original_manifest is None:
+        raise GateError('DAILY_ALREADY_POINTS_TO_AN_ADOPTED_REVISION')
+    if (directory.parent != daily.parent.parent.resolve() or (directory == daily.parent.resolve() and original_manifest is None)
+            or directory.name == 'daily' or job['manifest'].name != daily.name):
+        raise GateError('SEPARATE_SAME_DAY_REVISION_DIRECTORY_REQUIRED')
+    original = load_job(original_manifest or daily, root)
+    if (any(original['job'][key] != identity[key] for key in ('release_date', 'story_id', 'edition_id'))
+            or identity.get('destination', {}).get('program_id') != PROGRAM_ID
+            or original['job'].get('destination', {}).get('program_id') != PROGRAM_ID
+            or job['hashes']['metadata'] != original['hashes']['metadata']):
+        raise GateError('SAME_ORIGINAL_STORY_EDITION_PROGRAM_AND_METADATA_REQUIRED')
+    outputs = ('podcast_raw.wav', 'podcast.wav', 'podcast.mp3', 'audio_api_receipt.json',
+               'prepared_manifest.json', 'asr_receipt.json')
+    if any(p.is_symlink() for p in directory.rglob('*')) or any(
+            (directory / name).is_file() and (directory / name).stat().st_nlink > 1 for name in outputs):
+        raise GateError('ISOLATED_REVISION_FILES_REQUIRED')
+    if not isinstance(remote_id, str) or not re.fullmatch('[a-f0-9]{24}', remote_id):
+        raise GateError('ORIGINAL_SCHEDULED_EPISODE_ID_REQUIRED')
+    editions, stories = schedule_identities(root, day, identity)
+    state = lookup_schedule(db, day, editions, stories, exact_edition=identity['edition_id'])
+    if (not state or state['publication_status'] != 'SCHEDULED' or not state['receipt_verified']
+            or state['edition_id'] != identity['edition_id'] or state['remote_episode_id'] != remote_id):
+        raise GateError('VERIFIED_ORIGINAL_SCHEDULED_EPISODE_REQUIRED')
+    rows = db.execute("""SELECT story_id,edition_id,account_ref,status,target_release_at,
+                          native_episode_id,remote_url,release_package_sha256,asset_sha256,approval_ref
+                          FROM publications WHERE channel='xiaoyuzhou' AND
+                          (edition_id=? OR native_episode_id=? OR (account_ref=? AND target_release_at=?))""",
+                      (identity['edition_id'], remote_id, ACCOUNT_REF, state['release_at'])).fetchall()
+    prefix = (identity['story_id'], identity['edition_id'], ACCOUNT_REF, 'SCHEDULED', state['release_at'], remote_id)
+    if (len(rows) != 1 or rows[0][:6] != prefix or remote_episode_id(rows[0][6]) != remote_id
+            or rows[0][7] != state['release_package_sha256']):
+        raise GateError('UNIQUE_EXACT_SCHEDULED_PUBLICATION_ROW_REQUIRED')
+    return state, original, rows[0][8], rows[0][9]
+
+
 def prepare(manifest, root=ROOT, live=False, key_provider=credential,
             ffmpeg=FFMPEG,
-            ffprobe=FFPROBE):
+            ffprobe=FFPROBE, replace_scheduled=None):
     job = load_job(manifest, root)
     archive_policy = publication_config(root).get('publication_policy', {}).get('mode') == 'archive_after_quality'
     budget = budget_status(root)
-    existing = existing_submission(job, root, include_events=True)
-    if existing:
-        return {**existing, 'status': 'SKIP_EXISTING_PUBLICATION_STATE'}
+    if replace_scheduled is None:
+        existing = existing_submission(job, root, include_events=True)
+        if existing:
+            return {**existing, 'status': 'SKIP_EXISTING_PUBLICATION_STATE'}
+    else:
+        with read_db(root) as db:
+            db.execute('BEGIN')
+            scheduled_revision(job, root, replace_scheduled, db)
     prepared_file = job['out'] / 'prepared_manifest.json'
     if prepared_file.exists():
         prepared = validate_prepared(job, root, ffprobe, allow_anchor=live)
@@ -1466,7 +1512,8 @@ def record_schedule(manifest, receipt, root=ROOT, current=None, ffprobe=FFPROBE)
         # hash before attaching remote evidence, even if the title is unchanged.
         matches = []
         for event_type, raw, created in db.execute('SELECT event_type,evidence,created_at FROM events WHERE story_id=?', (identity['story_id'],)):
-            if 'ATTEMPT' not in event_type.upper() or event_type.upper().startswith(('PODCAST_ALERT_', 'DISTRIBUTION_')):
+            if (('ATTEMPT' not in event_type.upper() and event_type != 'PUBLICATION_SCHEDULED_AUDIO_REPLACEMENT')
+                    or event_type.upper().startswith(('PODCAST_ALERT_', 'DISTRIBUTION_'))):
                 continue
             try:
                 attempt = json.loads(raw)
@@ -1504,6 +1551,226 @@ def record_schedule(manifest, receipt, root=ROOT, current=None, ffprobe=FFPROBE)
     return schedule_state(day, root, identity)
 
 
+def replacement_base_readback(job, prepared, package, receipt_path):
+    directory = job['out'] / 'evidence'
+    raw = evidence_text(directory, receipt_path)
+    evidence = json.loads(raw)
+    first = evidence.get('record_read') or {}
+    result = evidence.get('final_record_read') or {}
+    download = evidence.get('download_result') or {}
+    data = result.get('data', {})
+    rid = package['base']['record_id']
+    if (result.get('ok') is not True or result.get('identity') != 'user'
+            or first.get('ok') is not True or first.get('identity') != 'user' or not data.get('rev')
+            or any(first.get('data', {}).get(key) != data.get(key) for key in ('record_id_list', 'rev', 'fields', 'data'))
+            or data.get('has_more') or data.get('record_id_list') != [rid] or len(data.get('data', [])) != 1):
+        raise GateError('REPLACEMENT_BASE_READBACK_REQUIRED')
+    row = dict(zip(data['fields'], data['data'][0]))
+    attachments = row.get('完整音频')
+    duration = row.get('时长（秒）')
+    if (row.get('版本') != package['version_label'] or row.get('选题') != package['title']
+            or row.get('发布简介') != package['description'] or row.get('口播正文', '').strip() != job['plain']
+            or row.get('语速') != 1 or type(duration) not in (int, float) or not math.isfinite(duration)
+            or abs(duration - prepared['audio']['actual_duration_seconds']) > .3
+            or not isinstance(attachments, list) or len(attachments) != 1 or not attachments[0].get('file_token')
+            or attachments[0].get('size') != prepared['audio']['bytes']
+            or any(owner_control_stops(row.get(key)) for key in ('审核状态', '发布控制', '发布进展'))):
+        raise GateError('REPLACEMENT_BASE_CONTENT_MISMATCH')
+    downloaded = directory / 'live_approval_audio.mp3'
+    downloaded_items = download.get('data', {}).get('downloaded', [])
+    if (download.get('ok') is not True or download.get('identity') != 'user' or len(downloaded_items) != 1
+            or downloaded_items[0].get('record_id') != rid
+            or downloaded_items[0].get('file_token') != attachments[0]['file_token']
+            or downloaded_items[0].get('size_bytes', downloaded_items[0].get('size')) != prepared['audio']['bytes']
+            or not isinstance(downloaded_items[0].get('saved_path'), str)
+            or Path(downloaded_items[0]['saved_path']).resolve() != downloaded.resolve()
+            or attachments[0]['file_token'] != evidence.get('download_file_token')
+            or evidence.get('downloaded_audio_sha256') != package['audio_sha256']
+            or not downloaded.is_file() or sha(downloaded.read_bytes()) != package['audio_sha256']):
+        raise GateError('REPLACEMENT_BASE_AUDIO_HASH_MISMATCH')
+    return sha(raw.encode())
+
+
+def replacement_native(job, prepared, package, native, remote_id, target):
+    url = 'https://podcaster.xiaoyuzhoufm.com/podcast/' + PROGRAM_ID + '/episode/' + remote_id + '/edit'
+    if (native.get('remote_episode_id') != remote_id or native.get('page_url', '').split('?')[0] != url
+            or native.get('episode_title') != package['title'] or native.get('saved_schedule_at') != target
+            or native.get('readback_kind') != 'REOPENED_EXISTING_EPISODE'
+            or native.get('unsaved_changes') is not False or native.get('schedule_persisted') is not True):
+        raise GateError('REOPENED_SAME_EPISODE_AND_SAVED_SLOT_REQUIRED')
+    digest = native.get('saved_audio_sha256')
+    if digest is not None:
+        if digest != package['audio_sha256']:
+            raise GateError('REOPENED_REPLACEMENT_AUDIO_HASH_MISMATCH')
+        return {'audio_identity_method': 'reopened_remote_hash'}
+    filename = 'podcast-' + package['audio_sha256'] + '.mp3'
+    seconds = native.get('saved_audio_duration_seconds')
+    actual = prepared['audio']['actual_duration_seconds']
+    if (type(seconds) not in (int, float) or not math.isfinite(seconds) or abs(seconds - actual) > 1
+            or not (job['out'] / filename).is_file() or sha((job['out'] / filename).read_bytes()) != package['audio_sha256']):
+        raise GateError('REOPENED_REPLACEMENT_AUDIO_IDENTITY_REQUIRED')
+    if native.get('saved_audio_filename') == filename:
+        return {'audio_identity_method': 'reopened_unique_filename_and_duration'}
+    ref = native.get('upload_readback') or {}
+    if not isinstance(ref.get('path'), str):
+        raise GateError('SEPARATE_ORIGINAL_EPISODE_UPLOAD_CAPTURE_REQUIRED')
+    raw = evidence_text(job['out'] / 'evidence', ref['path'])
+    upload = json.loads(raw)
+    uploaded_seconds = upload.get('uploaded_audio_duration_seconds')
+    captured = observation_time(upload.get('captured_at'))
+    if (sha(raw.encode()) != ref.get('sha256') or not isinstance(ref.get('capture_id'), str)
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{7,127}', ref['capture_id'])
+            or upload.get('capture_id') != ref['capture_id'] or ref['capture_id'] == native['capture_id']
+            or upload.get('remote_episode_id') != remote_id or upload.get('source_url') != upload.get('page_url')
+            or upload.get('page_url', '').split('?')[0] != url or upload.get('uploaded_audio_filename') != filename
+            or type(uploaded_seconds) not in (int, float) or not math.isfinite(uploaded_seconds)
+            or abs(uploaded_seconds - actual) > 1 or captured >= observation_time(native['captured_at'])):
+        raise GateError('SAME_EPISODE_HASH_NAMED_UPLOAD_BEFORE_REOPEN_REQUIRED')
+    return {'audio_identity_method': 'observed_upload_and_distinct_reopened_duration', 'upload_readback_text': raw,
+            'upload_readback_sha256': ref['sha256'], 'upload_observed_at': captured.isoformat()}
+
+
+def retain_dated_receipts(original, revision, apply=False):
+    """Keep prior timed captures and screenshots accessible via their existing daily links."""
+    for item in (original / 'evidence').iterdir():
+        if not re.fullmatch(r'[0-9]{4}[-_].+', item.name) or not item.is_file() or item.is_symlink():
+            continue
+        destination = revision / 'evidence' / item.name
+        if destination.exists():
+            if not destination.is_file() or sha(destination.read_bytes()) != sha(item.read_bytes()):
+                raise GateError('HISTORICAL_RECEIPT_FILENAME_CONFLICT')
+            continue
+        if not apply:
+            continue
+        # Publishing the copy with link() prevents a partial or overwritten receipt on retry.
+        with tempfile.NamedTemporaryFile(dir=destination.parent) as temporary:
+            temporary.write(item.read_bytes())
+            temporary.flush()
+            try:
+                os.link(temporary.name, destination)
+            except FileExistsError:
+                if not destination.is_file() or sha(destination.read_bytes()) != sha(item.read_bytes()):
+                    raise GateError('HISTORICAL_RECEIPT_FILENAME_CONFLICT')
+
+
+def activate_revision(daily, directory, backup):
+    """Swap a directory and a sibling link without removing the old directory at any point."""
+    if daily.is_symlink() and daily.resolve() == directory:
+        if not backup.is_dir() or backup.is_symlink():
+            raise GateError('ARCHIVED_ORIGINAL_DAILY_REQUIRED')
+        return
+    if daily.is_symlink() or not daily.is_dir():
+        raise GateError('ORIGINAL_DEFAULT_DIRECTORY_REQUIRED')
+    if not os.path.lexists(backup):
+        backup.symlink_to(directory.name, target_is_directory=True)
+    if not backup.is_symlink() or backup.resolve() != directory:
+        raise GateError('ARCHIVE_DESTINATION_IN_USE')
+    libc = ctypes.CDLL(None, use_errno=True)
+    if hasattr(libc, 'renamex_np'):
+        code = libc.renamex_np(os.fsencode(daily), os.fsencode(backup), 2)  # macOS RENAME_SWAP
+    elif hasattr(libc, 'renameat2'):
+        code = libc.renameat2(-100, os.fsencode(daily), -100, os.fsencode(backup), 2)  # Linux RENAME_EXCHANGE
+    else:
+        raise GateError('ATOMIC_DIRECTORY_EXCHANGE_UNAVAILABLE')
+    if code:
+        raise OSError(ctypes.get_errno(), 'atomic daily directory exchange failed')
+
+
+def adopt_scheduled(manifest, receipt, base_readback, remote_id, root=ROOT, current=None, ffprobe=FFPROBE, apply=False):
+    """Record a saved replacement locally, then activate its directory. Repeating finishes an interrupted activation."""
+    job = load_job(manifest, root)
+    prepared = validate_prepared(job, root, ffprobe)
+    package, fingerprint = release_package(job, prepared, root)
+    base_hash = replacement_base_readback(job, prepared, package, base_readback)
+    day = package['release_date']
+    target = release_times(day)['release_at']
+    stamp = current or now_shanghai()
+    report, observed, native, evidence = schedule_observation(job, receipt, fingerprint, target, stamp)
+    prior_hash = report.get('replaces_release_package_sha256')
+    if (not isinstance(prior_hash, str) or not re.fullmatch('[a-f0-9]{64}', prior_hash)
+            or prior_hash == fingerprint or report.get('remote_episode_id') != remote_id
+            or report.get('status') != 'SCHEDULED' or observed >= observation_time(target)):
+        raise GateError('SAME_ID_SCHEDULED_REPLACEMENT_RECEIPT_REQUIRED')
+    audio_identity = replacement_native(job, prepared, package, native, remote_id, target)
+    daily = default_manifest(root, day).parent
+    backup = daily.with_name('original-daily-' + prior_hash)
+    uri = (root / 'publication_ledger.sqlite3').resolve().as_uri()
+    with sqlite3.connect(uri + ('?mode=rw' if apply else '?mode=ro'), uri=True) as db:
+        db.execute('BEGIN IMMEDIATE' if apply else 'BEGIN')
+        active = daily.is_symlink() and daily.resolve() == job['out']
+        original_manifest = backup / manifest.name if active else None
+        state, original, audio, record = scheduled_revision(job, root, remote_id, db, original_manifest)
+        if record != package['base']['record_id']:
+            raise GateError('SAME_ARCHIVE_RECORD_REQUIRED')
+        recorded = db.execute('SELECT event_type,evidence FROM events WHERE native_capture_id=?',
+                              (native['capture_id'],)).fetchone()
+        if recorded:
+            old = json.loads(recorded[1])
+            if (recorded[0] != 'PUBLICATION_SCHEDULED_AUDIO_REPLACEMENT' or old.get('receipt_sha256') != evidence['receipt_sha256']
+                    or old.get('base_readback_sha256') != base_hash or old.get('release_package_sha256') != fingerprint
+                    or old.get('original_bundle_sha256') != original['bundle_sha256']
+                    or state['release_package_sha256'] != fingerprint or audio != package['audio_sha256']):
+                raise GateError('REPLACEMENT_CAPTURE_OR_CURRENT_BINDING_CHANGED')
+        else:
+            if stamp >= observation_time(target):
+                raise GateError('SCHEDULED_REPLACEMENT_REQUIRES_PRE_RELEASE_ACTIVATION')
+            if active or daily.is_symlink() or state['release_package_sha256'] != prior_hash or audio == package['audio_sha256']:
+                raise GateError('ORIGINAL_BOUND_PACKAGE_AND_CHANGED_AUDIO_REQUIRED')
+            old_prepared = validate_prepared(original, root, ffprobe)
+            old_package, original_hash = release_package(original, old_prepared, root)
+            if (original_hash != prior_hash or old_package['audio_sha256'] != audio
+                    or old_package['cover'] != package['cover'] or old_package['base'] != package['base']
+                    or observed <= observation_time(state['receipt_observed_at'])):
+                raise GateError('MATCHING_ORIGINAL_PACKAGE_AND_LATER_READBACK_REQUIRED')
+            if audio_identity.get('upload_observed_at') and (
+                    observation_time(audio_identity['upload_observed_at']) <= observation_time(state['receipt_observed_at'])
+                    or abs(native['saved_audio_duration_seconds'] - old_prepared['audio']['actual_duration_seconds']) <= 2):
+                raise GateError('DISTINCT_NEW_DURATION_AND_LATER_UPLOAD_REQUIRED')
+            if os.path.lexists(backup):
+                raise GateError('ARCHIVE_DESTINATION_IN_USE')
+            retain_dated_receipts(daily, job['out'], apply)
+            if apply:
+                snapshot = {str(path.relative_to(daily)): sha(path.read_bytes())
+                            for path in daily.rglob('*') if path.is_file()}
+                old = {'original_directory': str(daily), 'archive_directory': str(backup),
+                       'original_release_package': old_package, 'original_file_sha256': snapshot}
+                event = ledger_event(db, 'PUBLICATION_SCHEDULED_AUDIO_REPLACEMENT', package['story_id'], {
+                    'edition_id': package['edition_id'], 'program_id': PROGRAM_ID, 'target_release_at': target,
+                    'remote_episode_id': remote_id, 'creator_url': native['page_url'], 'release_package_sha256': fingerprint,
+                    'original_bundle_sha256': original['bundle_sha256'], 'original_release_package_sha256': prior_hash,
+                    'original_audio_sha256': audio, 'audio_sha256': package['audio_sha256'],
+                    'base_readback_sha256': base_hash, **old, **audio_identity, **evidence}, stamp.isoformat(), native['capture_id'])
+                cursor = db.execute("""UPDATE publications SET release_package_sha256=?,asset_sha256=?,remote_url=?,
+                                    native_receipt_event_id=?,updated_at=? WHERE channel='xiaoyuzhou' AND account_ref=?
+                                    AND native_episode_id=? AND edition_id=? AND status='SCHEDULED' AND release_package_sha256=?""",
+                                    (fingerprint, package['audio_sha256'], native['page_url'], event, stamp.isoformat(),
+                                     ACCOUNT_REF, remote_id, package['edition_id'], prior_hash))
+                if cursor.rowcount != 1:
+                    raise GateError('ORIGINAL_SCHEDULE_ROW_CHANGED')
+        if apply:
+            # Commit evidence before changing the default; the same receipt permits crash recovery.
+            db.commit()
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT status,release_package_sha256 FROM publications WHERE channel='xiaoyuzhou'
+                             AND account_ref=? AND native_episode_id=? AND edition_id=?""",
+                             (ACCOUNT_REF, remote_id, package['edition_id'])).fetchall()
+            if row != [('SCHEDULED', fingerprint)]:
+                raise GateError('SCHEDULE_CHANGED_BEFORE_DEFAULT_ACTIVATION')
+            if not daily.is_symlink():
+                retain_dated_receipts(daily, job['out'], apply=True)
+            activate_revision(daily, job['out'], backup)
+            if (old.get('archive_directory') != str(backup) or old.get('original_directory') != str(daily)
+                    or sha(json.dumps(old['original_release_package'], ensure_ascii=False, sort_keys=True).encode()) != prior_hash
+                    or any(not (backup / name).is_file() or sha((backup / name).read_bytes()) != digest
+                           for name, digest in old['original_file_sha256'].items())):
+                raise GateError('ORIGINAL_ARCHIVE_VERIFY_FAILED')
+    return {'status': 'SCHEDULED_REPLACEMENT_ADOPTED' if apply else 'REPLACEMENT_ADOPTION_VALIDATED',
+            'edition_id': package['edition_id'], 'remote_episode_id': remote_id, 'release_package_sha256': fingerprint,
+            'audio_sha256': package['audio_sha256'], 'audio_identity_method': audio_identity['audio_identity_method'],
+            'default_directory': str(daily), 'original_archive': str(backup),
+            'publishes': False, 'charged': False}
+
+
 def stage(directory, story_id, edition_id, release_date, writer, root=ROOT):
     directory = directory.resolve()
     if not directory.is_relative_to(root.resolve()):
@@ -1539,19 +1806,24 @@ def main():
     p.add_argument('--edition-id', required=True)
     p.add_argument('--date', required=True)
     p.add_argument('--writer', required=True)
-    for command in ('prepare', 'publish-check', 'asr-diff', 'release-package', 'reserve-schedule', 'record-schedule'):
+    for command in ('prepare', 'publish-check', 'asr-diff', 'release-package', 'reserve-schedule', 'record-schedule', 'adopt-scheduled'):
         p = sub.add_parser(command)
         p.add_argument('--manifest', type=Path, required=True)
         if command == 'prepare':
             p.add_argument('--live', action='store_true')
+            p.add_argument('--replace-scheduled', metavar='ORIGINAL_REMOTE_ID')
         elif command == 'publish-check':
             p.add_argument('--live-check', action='store_true')
             p.add_argument('--authorization', type=Path)
             p.add_argument('--authorization-sha256')
         elif command == 'reserve-schedule':
             p.add_argument('--preflight', type=Path, required=True)
-        elif command == 'record-schedule':
+        elif command in ('record-schedule', 'adopt-scheduled'):
             p.add_argument('--receipt', type=Path, required=True)
+            if command == 'adopt-scheduled':
+                p.add_argument('--remote-id', required=True)
+                p.add_argument('--base-readback', type=Path, required=True)
+                p.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     if args.command in ('plan', 'status'):
         manifest = default_manifest(ROOT, args.date)
@@ -1564,12 +1836,14 @@ def main():
         result = reserve_schedule(args.manifest, args.preflight)
     elif args.command == 'record-schedule':
         result = record_schedule(args.manifest, args.receipt)
+    elif args.command == 'adopt-scheduled':
+        result = adopt_scheduled(args.manifest, args.receipt, args.base_readback, args.remote_id, apply=args.apply)
     elif args.command == 'daily-audit':
         result = daily_audit(args.date)
     elif args.command == 'stage':
         result = stage(args.directory, args.story_id, args.edition_id, args.date, args.writer)
     elif args.command == 'prepare':
-        result = prepare(args.manifest, live=args.live)
+        result = prepare(args.manifest, live=args.live, replace_scheduled=args.replace_scheduled)
     elif args.command == 'asr-diff':
         job = load_job(args.manifest)
         path = job['out'] / 'podcast.mp3'

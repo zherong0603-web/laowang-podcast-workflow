@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -75,7 +76,7 @@ class DailySafety(unittest.TestCase):
             out.writeframes(b'\x00\x00' * (seconds * 24000))
         return stream.getvalue()
 
-    def perform_mocked_prepare(self, seconds=181, output_tokens=2000, asr_seconds=None, asr_text=None):
+    def perform_mocked_prepare(self, seconds=181, output_tokens=2000, asr_seconds=None, asr_text=None, replace_scheduled=None):
         requests = []
         def fake_api(key, path, body):
             self.assertEqual(key, 'SYNTHETIC_TEST_KEY')
@@ -89,7 +90,8 @@ class DailySafety(unittest.TestCase):
             def open(self, request, timeout):
                 return io.BytesIO(json.dumps(transcript).encode())
         with patch.object(d.owner, 'api', side_effect=fake_api), patch.object(d, 'download_audio', return_value=self.raw_wav(seconds)), patch.object(d.urllib.request, 'build_opener', return_value=Opener()):
-            result = d.prepare(self.manifest, self.root, live=True, key_provider=lambda: 'SYNTHETIC_TEST_KEY')
+            result = d.prepare(self.manifest, self.root, live=True, key_provider=lambda: 'SYNTHETIC_TEST_KEY',
+                               replace_scheduled=replace_scheduled)
         return result, requests
 
     def ready_with_approval(self, current):
@@ -1064,6 +1066,108 @@ class DailySafety(unittest.TestCase):
         path = self.observation(self.readback if native is None else native, now=now, status=status,
                                 remote_episode_id=self.eid, **fields)
         return d.record_schedule(self.manifest, path, self.root, now or self.check_at)
+
+    def test_replace_scheduled_retains_original_and_recovers_after_interrupted_activation(self):
+        self.schedule_fixture()
+        original = self.out
+        # A shared program cover has a stable path across editions.
+        spec = json.loads((original / 'release_package.json').read_text())
+        for key in ('path', 'platform_evidence_file'):
+            source = original / spec['cover'][key]
+            target = self.root / source.name
+            shutil.copyfile(source, target)
+            spec['cover'][key] = str(target)
+        d.dump(original / 'release_package.json', spec)
+        config = d.publication_config(self.root)
+        config['destination']['cover_path'] = spec['cover']['path']
+        d.dump(self.root / 'podcast_config.json', config)
+        self.pkg, self.fingerprint = d.release_package(self.job, d.validate_prepared(self.job, self.root, d.FFPROBE), self.root)
+        old_fingerprint = self.fingerprint
+        self.reserve_native()
+        self.record_native('SCHEDULED')
+        with self.assertRaisesRegex(d.GateError, 'SEPARATE_SAME_DAY'):
+            d.prepare(self.manifest, self.root, replace_scheduled=self.eid)
+        old_mp3 = (original / 'podcast.mp3').read_bytes()
+        (original / 'evidence/1500-receipt.json').write_text('original capture')
+        (original / 'evidence/offline_obsolete_audit.json').write_text('old generic status')
+        self.out = original.with_name('approved-audio')
+        self.out.mkdir()
+        for key in d.FILES:
+            name = self.job['job']['files'][key]
+            shutil.copyfile(original / name, self.out / name)
+        self.plain += '修订后的录音。'
+        (self.out / 'podcast_script.txt').write_text(self.plain)
+        (self.out / 'tts_input.txt').write_text(self.plain)
+        self.manifest = self.out / 'production_manifest.json'
+        self.stage_and_review()
+        self.assertEqual(d.prepare(self.manifest, self.root)['status'], 'SKIP_EXISTING_PUBLICATION_STATE')
+        with self.assertRaisesRegex(d.GateError, 'VERIFIED_ORIGINAL_SCHEDULED'):
+            d.prepare(self.manifest, self.root, replace_scheduled='0' * 24)
+        self.assertEqual(d.prepare(self.manifest, self.root, replace_scheduled=self.eid)['status'], 'DRY_RUN_READY')
+        result, _ = self.perform_mocked_prepare(seconds=193, replace_scheduled=self.eid)
+        job = d.load_job(self.manifest, self.root)
+        binding = json.loads((original / 'feishu_binding.json').read_text())
+        binding['production_bundle_sha256'] = job['bundle_sha256']
+        d.dump(self.out / 'feishu_binding.json', binding)
+        spec['production_bundle_sha256'] = job['bundle_sha256']
+        spec['audio_review'].update(bundle_sha256=job['bundle_sha256'], audio_sha256=result['audio']['sha256'])
+        shutil.copyfile(original / spec['audio_review']['evidence_file'], self.out / spec['audio_review']['evidence_file'])
+        d.dump(self.out / 'release_package.json', spec)
+        self.pkg, self.fingerprint = d.release_package(job, result, self.root)
+        later = self.check_at + timedelta(minutes=2)
+        self.out.joinpath('evidence').mkdir()
+        row = self.live_row['data']['data'][0]
+        row[4:8] = [self.plain, 1, result['audio']['actual_duration_seconds'],
+                    [{'file_token': 'new-file', 'size': result['audio']['bytes']}]]
+        d.dump(self.out / 'evidence/base.json', {'record_read': self.live_row, 'final_record_read': self.live_row,
+               'download_file_token': 'new-file', 'download_result': {'ok': True, 'identity': 'user', 'data': {'downloaded': [
+                   {'record_id': 'synthetic-row', 'file_token': 'new-file', 'size_bytes': result['audio']['bytes'],
+                    'saved_path': str(self.out / 'evidence/live_approval_audio.mp3')}]}},
+               'downloaded_audio_sha256': result['audio']['sha256']})
+        shutil.copyfile(self.out / 'podcast.mp3', self.out / 'evidence/live_approval_audio.mp3')
+        filename = 'podcast-' + result['audio']['sha256'] + '.mp3'
+        shutil.copyfile(self.out / 'podcast.mp3', self.out / filename)
+        upload = self.out / 'evidence/upload.json'
+        d.dump(upload, {'capture_id': 'unique-upload-01', 'captured_at': (later - timedelta(seconds=15)).isoformat(),
+               'remote_episode_id': self.eid, 'page_url': self.readback['page_url'], 'source_url': self.readback['page_url'],
+               'uploaded_audio_filename': filename, 'uploaded_audio_duration_seconds': 193})
+        readback = dict(self.readback, saved_audio_duration_seconds=193, upload_readback={
+            'capture_id': 'unique-upload-01', 'path': upload.name, 'sha256': d.sha(upload.read_bytes())})
+        fields = {'status': 'SCHEDULED', 'remote_episode_id': self.eid, 'replaces_release_package_sha256': old_fingerprint}
+        receipt = self.observation(self.readback, later, **fields)
+        def adopt(apply=False, now=None):
+            return d.adopt_scheduled(self.manifest, receipt, 'base.json', self.eid, self.root, now or later, apply=apply)
+        with self.assertRaisesRegex(d.GateError, 'REOPENED_REPLACEMENT_AUDIO_IDENTITY'):
+            adopt(True)
+        self.observation(readback, later, **fields)
+        self.assertEqual(adopt()['status'], 'REPLACEMENT_ADOPTION_VALIDATED')
+        after_slot = later + timedelta(hours=1)
+        with self.assertRaisesRegex(d.GateError, 'REQUIRES_PRE_RELEASE_ACTIVATION'):
+            adopt(True, after_slot)
+        self.assertEqual(d.schedule_state('2030-11-07', self.root)['release_package_sha256'], old_fingerprint)
+        with patch.object(d, 'activate_revision', side_effect=OSError('simulated interruption')):
+            with self.assertRaises(OSError):
+                adopt(True)
+        self.assertFalse(original.is_symlink())
+        result = adopt(True, after_slot)
+        self.assertEqual(adopt(True, after_slot), result)
+        self.assertEqual(original.resolve(), self.out.resolve())
+        self.assertEqual((Path(result['original_archive']) / 'podcast.mp3').read_bytes(), old_mp3)
+        self.assertEqual((original / 'evidence/1500-receipt.json').read_text(), 'original capture')
+        self.assertFalse((original / 'evidence/offline_obsolete_audit.json').exists())
+        state = d.schedule_state('2030-11-07', self.root)
+        self.assertEqual((state['release_package_sha256'], state['remote_episode_id'], state['receipt_verified']),
+                         (self.fingerprint, self.eid, True))
+        audit = d.daily_audit('2030-11-06', self.root)
+        self.assertEqual(audit['checks']['next_day_production']['release_package_sha256'], self.fingerprint)
+        self.assertEqual(audit['checks']['next_day_native_schedule']['publication_status'], 'SCHEDULED')
+        with d.read_db(self.root) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT event_type FROM events ORDER BY event_id')],
+                             ['PUBLICATION_ATTEMPTED', 'PUBLICATION_SCHEDULED', 'PUBLICATION_SCHEDULED_AUDIO_REPLACEMENT'])
+        with self.assertRaisesRegex(d.GateError, 'DAILY_ALREADY_POINTS'):
+            d.prepare(self.manifest, self.root, replace_scheduled=self.eid)
+        # A subsequent, genuine schedule recheck can still refresh the same cut.
+        self.assertTrue(self.record_native('SCHEDULED', later + timedelta(seconds=1))['receipt_verified'])
 
     def test_creator_default_all_query_and_utc_z_capture(self):
         self.schedule_fixture()
