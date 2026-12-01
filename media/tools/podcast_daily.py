@@ -192,11 +192,25 @@ def configured_schedule_hour(config, key):
     return hour
 
 
-def scheduling_window(release_date, current, config=None):
+def special_release(config, identity=None):
+    """Return only the operator-configured, exact edition and time."""
+    identity = identity or {}
+    special = config.get('schedule', {}).get('special_releases', {}).get(identity.get('edition_id'))
+    if special is None:
+        return None
+    day = identity['release_date']
+    if (special['release_date'] != day or special['story_id'] != identity['story_id']
+            or not re.fullmatch(r'(?:0[89]|1[0-9]|2[0-3]):[0-5][0-9]', special['time'])
+            or not re.fullmatch(r'[a-f0-9]{24}', special['regular_episode_id'])):
+        raise GateError('INVALID_SPECIAL_RELEASE_SCOPE')
+    return special
+
+
+def scheduling_window(release_date, current, config=None, special=None):
     """Return the exact Shanghai scheduling slots for this release date."""
     config = config or {}
     day = date.fromisoformat(release_date)
-    release = datetime.combine(day, time(7), TZ)
+    release = datetime.combine(day, time.fromisoformat(special['time']) if special else time(7), TZ)
     archive = config.get('publication_policy', {}).get('mode') == 'archive_after_quality'
     windows = []
     if prior_evening_enabled(config):
@@ -214,12 +228,12 @@ def scheduling_window(release_date, current, config=None):
             'timezone': 'Asia/Shanghai'}
 
 
-def release_times(release_date, config=None):
+def release_times(release_date, config=None, special=None):
     config = config or {}
     prepare_hour = configured_schedule_hour(config, 'prepare_hour')
     prepare_role = f'{prepare_hour:02d}:00'
     day = date.fromisoformat(release_date)
-    release = datetime.combine(day, time(7), TZ)
+    release = datetime.combine(day, time.fromisoformat(special['time']) if special else time(7), TZ)
     result = {'release_at': release.isoformat(),
             'prepare_at': datetime.combine(day - timedelta(days=1), time(prepare_hour), TZ).isoformat(),
             'schedule_approved_at': datetime.combine(day, time(6), TZ).isoformat(),
@@ -227,7 +241,7 @@ def release_times(release_date, config=None):
             'roles': {prepare_role: 'prepare next-day edition for owner review', '06:00': 'schedule only the approved edition natively for07:00', '07:00': 'verify platform receipt and public playback; never catch up unapproved or missed releases'},
             'timezone': 'Asia/Shanghai'}
     if prior_evening_enabled(config):
-        windows = scheduling_window(release_date, release, config)['windows']
+        windows = scheduling_window(release_date, release, config, special)['windows']
         result.update({'schedule_at': windows[0]['starts_at'],
                        'scheduling_windows': windows,
                        'roles': {
@@ -635,8 +649,8 @@ def scheduled_revision(job, root, remote_id, db, original_manifest=None):
         raise GateError('ISOLATED_REVISION_FILES_REQUIRED')
     if not isinstance(remote_id, str) or not re.fullmatch('[a-f0-9]{24}', remote_id):
         raise GateError('ORIGINAL_SCHEDULED_EPISODE_ID_REQUIRED')
-    editions, stories = schedule_identities(root, day, identity)
-    state = lookup_schedule(db, day, editions, stories, exact_edition=identity['edition_id'])
+    editions, stories, scope = schedule_scope(root, day, identity)
+    state = lookup_schedule(db, day, editions, stories, exact_edition=identity['edition_id'], **scope)
     if (not state or state['publication_status'] != 'SCHEDULED' or not state['receipt_verified']
             or state['edition_id'] != identity['edition_id'] or state['remote_episode_id'] != remote_id):
         raise GateError('VERIFIED_ORIGINAL_SCHEDULED_EPISODE_REQUIRED')
@@ -683,7 +697,8 @@ def prepare(manifest, root=ROOT, live=False, key_provider=credential,
         raise GateError('MONTHLY_30_CNY_LIMIT')
     if not live:
         return {'status': 'DRY_RUN_READY', 'edition_id': job['job']['edition_id'], 'bundle_sha256': job['bundle_sha256'],
-                **release_times(job['job']['release_date'], publication_config(root)), 'voice': VOICE_DISPLAY_NAME, 'rate': 1.0,
+                **release_times(job['job']['release_date'], publication_config(root),
+                                special_release(publication_config(root), job['job'])), 'voice': VOICE_DISPLAY_NAME, 'rate': 1.0,
                 'minimum_actual_duration_seconds': job['profile']['minimum_actual_duration_seconds'],
                 'budget': budget, 'charged': False, 'publishes': False}
     cached_asr = (job['out'] / 'asr_receipt.json').exists()
@@ -709,7 +724,8 @@ def prepare(manifest, root=ROOT, live=False, key_provider=credential,
         record_call(root, receipt['call_id'], status='CONTENT_QC_FAILED')
         raise
     result = {'story_id': job['job']['story_id'], 'edition_id': job['job']['edition_id'],
-              'release_date': job['job']['release_date'], **release_times(job['job']['release_date'], publication_config(root)),
+              'release_date': job['job']['release_date'], **release_times(job['job']['release_date'], publication_config(root),
+                                special_release(publication_config(root), job['job'])),
               'version_label': job['job'].get('version_label', job['job']['edition_id']),
               'production_bundle_sha256': job['bundle_sha256'], 'approval_opened_at': now_shanghai().isoformat(),
               'target_program_id': PROGRAM_ID, 'target_program_title': PROGRAM_TITLE, 'review_base_url': REVIEW_BASE_URL,
@@ -843,6 +859,9 @@ def release_package(job, prepared, root):
               'cover': cover, 'platform_cover_evidence': cover_evidence,
               'audio_review': {'reviewer': reviewer, **audio_evidence},
               'base': {'base_url': REVIEW_BASE_URL, 'table_id': REVIEW_TABLE_ID, 'record_id': binding['record_id']}}
+    special = special_release(publication_config(root), job['job'])
+    if special:
+        result['release_at'] = release_times(job['job']['release_date'], special=special)['release_at']
     return result, sha(json.dumps(result, ensure_ascii=False, sort_keys=True).encode())
 
 
@@ -901,6 +920,18 @@ def publication_authority(job, package, package_sha256, root, current, authoriza
                                     'standing_archive_publish', root, current)
     if auth.get('timezone') != 'Asia/Shanghai' or auth.get('release_time') != '07:00' or auth.get('allow_automatic_late_publish') is not False:
         raise GateError('STANDING_PUBLICATION_SCHEDULE_SCOPE_INVALID')
+    special = special_release(config, job['job'])
+    if special:
+        evidence = bound_file(root, root, special.get('authorization'), 'SPECIAL_OWNER_AUTHORIZATION')
+        approved = json.loads((root / evidence['path']).read_text())
+        expected = {k: job['job'][k] for k in ('edition_id', 'release_date', 'story_id')}
+        expected['release_at'] = package['release_at']
+        if (approved.get('source') != 'owner_chat' or approved.get('program_id') != PROGRAM_ID
+                or not isinstance(approved.get('quote'), str) or not approved['quote'].strip()
+                or any(approved.get(k) != v for k, v in expected.items())):
+            raise GateError('SPECIAL_OWNER_AUTHORIZATION_SCOPE_INVALID')
+        return {'mode': 'archive_after_quality', 'source': 'owner_special_chat+live_Base_archive',
+                'authorization_sha256': evidence['sha256'], 'authorized_at': auth['authorized_at']}
     return {'mode': 'archive_after_quality', 'source': 'owner_standing_chat+live_Base_archive',
             'authorization_sha256': policy['standing_authorization_sha256'], 'authorized_at': auth['authorized_at']}
 
@@ -1031,6 +1062,21 @@ def schedule_identities(root, day, identity=None):
     return editions, stories
 
 
+def schedule_scope(root, day, identity):
+    config = publication_config(root)
+    special = special_release(config, identity)
+    other = config.get('schedule', {}).get('special_releases', {})
+    if special:
+        editions, stories = {identity['edition_id']}, {identity['story_id']}
+    else:
+        editions, stories = schedule_identities(root, day, identity)
+    excluded_editions = {key for key, value in other.items()
+                         if value['release_date'] == day and key != (identity or {}).get('edition_id')}
+    excluded_stories = {other[key]['story_id'] for key in excluded_editions} - (stories if special else set())
+    return editions - excluded_editions, stories - excluded_stories, {
+        'special': special, 'excluded_editions': excluded_editions, 'excluded_stories': excluded_stories}
+
+
 def remote_episode_id(url):
     if not isinstance(url, str):
         return None
@@ -1039,17 +1085,28 @@ def remote_episode_id(url):
     return match[1] if match else None
 
 
-def lookup_schedule(db, day, editions, stories, include_events=True, exact_edition=None):
-    target = release_times(day)['release_at']
+def lookup_schedule(db, day, editions, stories, include_events=True, exact_edition=None,
+                    special=None, excluded_editions=(), excluded_stories=()):
+    target = release_times(day, special=special)['release_at']
     states = []
     def terminal(value):
         return bool(re.search(r'CANCEL|REVOK|WITHDRAW|REJECT|STOPPED|PAUS|TERMINATED|UNSCHEDULED|UNPUBLISH|REMOVED|SUPERSED|DELET|BLOCKED', value))
     def belongs(edition, story):
         return (edition in editions or story in stories or
-                any(isinstance(x, str) and x.startswith(day + '-') for x in (edition, story)))
+                (not special and any(isinstance(x, str) and x.startswith(day + '-') for x in (edition, story))))
     columns = {r[1] for r in db.execute('PRAGMA table_info(publications)')}
     fields = ['edition_id', 'story_id', 'status', 'remote_url', 'account_ref']
     extra = ['target_release_at', 'release_package_sha256', 'native_episode_id']
+    excluded_editions, excluded_stories = set(excluded_editions), set(excluded_stories)
+    if not special and 'target_release_at' in columns:
+        other_slots = db.execute(
+            "SELECT edition_id,story_id FROM publications WHERE channel='xiaoyuzhou' AND account_ref=? "
+            "AND target_release_at LIKE ? AND target_release_at<>?", (ACCOUNT_REF, day + 'T%', target))
+        for edition, story in other_slots:
+            excluded_editions.add(edition)
+            excluded_stories.add(story)
+        editions.difference_update(excluded_editions)
+        stories.difference_update(excluded_stories)
     if include_events and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
         for kind, story, raw in db.execute('SELECT event_type,story_id,evidence FROM events ORDER BY event_id'):
             kind = (kind or '').upper()
@@ -1071,7 +1128,9 @@ def lookup_schedule(db, day, editions, stories, include_events=True, exact_editi
                 continue
             edition = data.get('edition_id') or data.get('version_label') or data.get('version')
             times = [data.get(key) for key in ('release_at', 'target_release_at', 'expected_release_at', 'scheduled_at')]
-            if not (target in times or data.get('release_date') == day or belongs(edition, story)
+            if target not in times and (edition in excluded_editions or story in excluded_stories):
+                continue
+            if not (target in times or (not special and data.get('release_date') == day) or belongs(edition, story)
                     or (not data and any(e in (raw or '') for e in editions))
                     or (not story and not edition and not any(times) and not data.get('release_date'))):
                 continue
@@ -1100,6 +1159,8 @@ def lookup_schedule(db, day, editions, stories, include_events=True, exact_editi
             'SELECT ' + ','.join(fields + [c if c in columns else 'NULL' for c in extra])
             + " FROM publications WHERE channel='xiaoyuzhou'"):
         if account and account.startswith('xiaoyuzhou:podcast:') and account != ACCOUNT_REF:
+            continue
+        if slot != target and (edition in excluded_editions or story in excluded_stories):
             continue
         if slot != target and not belongs(edition, story):
             continue
@@ -1160,14 +1221,14 @@ def lookup_schedule(db, day, editions, stories, include_events=True, exact_editi
 
 def schedule_state(day, root=ROOT, identity=None, include_events=True):
     date.fromisoformat(day)
-    editions, stories = schedule_identities(root, day, identity)
+    editions, stories, scope = schedule_scope(root, day, identity)
     with read_db(root) as db:
         db.execute('BEGIN')
-        return lookup_schedule(db, day, editions, stories, include_events, (identity or {}).get('edition_id')) or {
+        return lookup_schedule(db, day, editions, stories, include_events, (identity or {}).get('edition_id'), **scope) or {
             'status': 'NO_LOCAL_SUBMISSION_FOUND', 'publish_allowed': False, 'remote_episode_id': None,
             'publication_status': None, 'release_package_sha256': None, 'remote_url': None,
             'receipt_verified': False, 'receipt_sha256': None, 'receipt_evidence_sha256': None, 'receipt_observed_at': None,
-            'release_at': release_times(day)['release_at'], 'lookup': 'SEARCH_CREATOR_LIST_BEFORE_CREATION', 'charged': False}
+            'release_at': release_times(day, special=scope['special'])['release_at'], 'lookup': 'SEARCH_CREATOR_LIST_BEFORE_CREATION', 'charged': False}
 
 
 def existing_submission(job, root, include_events=False):
@@ -1176,7 +1237,7 @@ def existing_submission(job, root, include_events=False):
     return state if state.get('verify_remote_only') else None
 
 
-def recheck_scheduling(root, original_config, release_date, current, active_window, one_time_late=False):
+def recheck_scheduling(root, original_config, release_date, current, active_window, one_time_late=False, special=None):
     """Fail closed if controls or the selected slot changed during a live read."""
     config = publication_config(root)
     policy = config.get('publication_policy', {})
@@ -1189,7 +1250,7 @@ def recheck_scheduling(root, original_config, release_date, current, active_wind
     if config.get('schedule', {}) != original_config.get('schedule', {}):
         raise GateError('SCHEDULING_CONFIG_CHANGED_DURING_LIVE_CHECK')
     if not one_time_late and (active_window is None or
-            scheduling_window(release_date, current, config)['active'] != active_window):
+            scheduling_window(release_date, current, config, special)['active'] != active_window):
         raise GateError('SCHEDULING_WINDOW_EXPIRED_DURING_LIVE_CHECK')
 
 
@@ -1224,7 +1285,8 @@ def publish_check(manifest, root=ROOT, current=None, live_check=False, cli_runne
         owner_authority = publication_authority(job, package, package_sha256, root, current, authorization, authorization_sha256)
         if live_check and injected_time and cli_runner is lark_read:
             raise GateError('LIVE_ARCHIVE_AUTHORITY_REQUIRES_REAL_CLOCK')
-    window = scheduling_window(job['job']['release_date'], current, config)
+    special = special_release(config, job['job'])
+    window = scheduling_window(job['job']['release_date'], current, config, special)
     release = datetime.fromisoformat(window['release_at'])
     active_window = window['active']
     one_time_late = owner_authority['mode'] == 'one_time_late_publish'
@@ -1246,7 +1308,7 @@ def publish_check(manifest, root=ROOT, current=None, live_check=False, cli_runne
     if existing:
         return existing
     final_time = current if injected_time else now_shanghai()
-    recheck_scheduling(root, config, job['job']['release_date'], final_time, active_window, one_time_late)
+    recheck_scheduling(root, config, job['job']['release_date'], final_time, active_window, one_time_late, special)
     if one_time_late:
         publication_authority(job, package, package_sha256, root, final_time, authorization, authorization_sha256)
     if archive_mode:
@@ -1264,7 +1326,7 @@ def publish_check(manifest, root=ROOT, current=None, live_check=False, cli_runne
         if publication_authority(final_job, package, package_sha256, root, latest_time, authorization, authorization_sha256) != owner_authority:
             raise GateError('OWNER_AUTHORITY_CHANGED_DURING_ARCHIVE_CHECK')
         recheck_scheduling(root, config, job['job']['release_date'],
-                           current if injected_time else now_shanghai(), active_window, one_time_late)
+                           current if injected_time else now_shanghai(), active_window, one_time_late, special)
         return {'status': 'AUTHORIZED_ONE_TIME_LATE_PUBLICATION' if one_time_late else 'QUALITY_PASSED_READY_FOR_PLATFORM_SCHEDULING',
                 'publish_allowed': True, 'release_at': release.isoformat(), 'set_platform_schedule': not one_time_late,
                 'publish_immediately': one_time_late, 'target_program_id': PROGRAM_ID, 'target_program_title': PROGRAM_TITLE,
@@ -1364,6 +1426,13 @@ def check_native_preflight(job, report, captured, target, root=ROOT):
             captured.get('form_url') != base + '/create' or captured.get('form_title') != job['metadata']['title'] or
             captured.get('selected_release_at') != target or captured.get('create_clicked') is not False):
         raise GateError('FRESH_CREATOR_LIST_AND_EXACT_NATIVE_FORM_REQUIRED')
+    special = special_release(publication_config(root), job['job'])
+    if special:
+        regular = schedule_state(target[:10], root)
+        if (regular.get('remote_episode_id') != special['regular_episode_id'] or
+                not (regular.get('publication_status') == 'PUBLISHED' or
+                     regular.get('publication_status') == 'SCHEDULED' and regular.get('receipt_verified'))):
+            raise GateError('SPECIAL_REGULAR_SLOT_RECEIPT_REQUIRED')
     for episode in captured['episodes']:
         if (not isinstance(episode, dict) or not remote_episode_id(episode.get('url')) or
                 not isinstance(episode.get('title'), str) or not episode['title'].strip()):
@@ -1372,7 +1441,8 @@ def check_native_preflight(job, report, captured, target, root=ROOT):
             release_day = date.fromisoformat(episode['release_date'])
         except (TypeError, KeyError, ValueError):
             raise GateError('REMOTE_EPISODE_DATE_REQUIRES_ORIGINAL_LOOKUP') from None
-        if episode['title'].strip() == job['metadata']['title'] or release_day.isoformat() == target[:10]:
+        regular = special and remote_episode_id(episode['url']) == special['regular_episode_id']
+        if episode['title'].strip() == job['metadata']['title'] or (release_day.isoformat() == target[:10] and not regular):
             raise GateError('EXISTING_REMOTE_CANDIDATE_VERIFY_ORIGINAL_ONLY')
     if captured.get('agreement') == 'NOT_PRESENT':
         if any(captured.get(key) is not None for key in
@@ -1434,13 +1504,13 @@ def reserve_schedule(manifest, preflight, root=ROOT, current=None, cli_runner=la
         job = load_job(manifest, root)
         identity = job['job']
         day = identity['release_date']
-        editions, stories = schedule_identities(root, day, identity)
-        found = lookup_schedule(db, day, editions, stories, exact_edition=identity['edition_id'])
+        editions, stories, scope = schedule_scope(root, day, identity)
+        found = lookup_schedule(db, day, editions, stories, exact_edition=identity['edition_id'], **scope)
         if found:
             return found
         prepared = validate_prepared(job, root, ffprobe)
         package, fingerprint = release_package(job, prepared, root)
-        target = release_times(day)['release_at']
+        target = release_times(day, special=scope['special'])['release_at']
         stamp = current or now_shanghai()
         if (gate.get('release_package_sha256') != fingerprint or
                 gate.get('audio_sha256') != prepared['audio']['sha256'] or gate['release_at'] != target):
@@ -1451,7 +1521,7 @@ def reserve_schedule(manifest, preflight, root=ROOT, current=None, cli_runner=la
             raise GateError('OWNER_AUTHORITY_CHANGED_DURING_ARCHIVE_CHECK')
         stamp = current or now_shanghai()
         window = gate['scheduling_window']
-        recheck_scheduling(root, before, day, stamp, window)
+        recheck_scheduling(root, before, day, stamp, window, special=scope['special'])
         if (observed < observation_time(window['starts_at']) or stamp - observed > timedelta(minutes=5)):
             raise GateError('REFRESH_CREATOR_LIST_AND_FORM_BEFORE_RESERVATION')
         check_native_preflight(job, report, captured, target, root)
@@ -1474,11 +1544,11 @@ def record_schedule(manifest, receipt, root=ROOT, current=None, ffprobe=FFPROBE)
     job = load_job(manifest, root)
     identity = job['job']
     day = identity['release_date']
-    target = release_times(day)['release_at']
+    editions, stories, scope = schedule_scope(root, day, identity)
+    target = release_times(day, special=scope['special'])['release_at']
     with sqlite3.connect((root / 'publication_ledger.sqlite3').resolve().as_uri() + '?mode=rw', uri=True) as db:
         db.execute('BEGIN IMMEDIATE')
-        editions, stories = schedule_identities(root, day, identity)
-        previous = lookup_schedule(db, day, editions, stories, exact_edition=identity['edition_id'])
+        previous = lookup_schedule(db, day, editions, stories, exact_edition=identity['edition_id'], **scope)
         if not previous or previous['publication_status'] not in ('ATTEMPTED', 'UNKNOWN', 'SUBMISSION_UNKNOWN', 'SUBMITTED', 'SCHEDULED'):
             raise GateError('EXISTING_UNIQUE_ATTEMPT_REQUIRED')
         prepared = validate_prepared(job, root, ffprobe)

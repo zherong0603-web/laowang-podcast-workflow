@@ -1296,6 +1296,36 @@ class DailySafety(unittest.TestCase):
         self.assertEqual(state['release_package_sha256'], self.fingerprint)
         self.assertFalse(state['publish_allowed'])
 
+    def test_special_release_preserves_regular_slot_and_blocks_other_same_day_items(self):
+        day = '2026-11-07'
+        identity = {'release_date': day, 'edition_id': 'extra', 'story_id': 'extra-story'}
+        regular_id, extra_id = '1' * 24, '2' * 24
+        special = {**identity, 'regular_episode_id': regular_id, 'time': '12:00'}
+        d.dump(self.root / 'podcast_config.json', {'schedule': {'special_releases': {'extra': special}}})
+        regular_target, extra_target = day + 'T07:00:00+08:00', day + 'T12:00:00+08:00'
+        base = 'https://podcaster.xiaoyuzhoufm.com/podcast/' + d.PROGRAM_ID + '/episode'
+        form = {'list_url': base, 'form_url': base + '/create', 'list_complete': True, 'form_title': 'Extra',
+                'selected_release_at': extra_target, 'create_clicked': False, 'agreement': 'NOT_PRESENT',
+                'episodes': [{'release_date': day, 'title': 'Regular', 'url': f'{base}/{regular_id}/stats'}]}
+        job = {'job': identity, 'metadata': {'title': 'Extra'}}
+        with sqlite3.connect(self.root / 'publication_ledger.sqlite3') as db:
+            d.schedule_schema(db)
+            db.execute("INSERT INTO publications(edition_id,story_id,channel,account_ref,status,native_episode_id,target_release_at) VALUES(?,?,'xiaoyuzhou',?,'PUBLISHED',?,?)",
+                       ('regular', day + '-regular', d.ACCOUNT_REF, regular_id, regular_target))
+        d.check_native_preflight(job, {}, form, extra_target, self.root)
+        form['episodes'].append({'release_date': day, 'title': 'Unknown', 'url': f'{base}/{extra_id}/stats'})
+        with self.assertRaisesRegex(d.GateError, 'EXISTING_REMOTE_CANDIDATE'):
+            d.check_native_preflight(job, {}, form, extra_target, self.root)
+        self.assertEqual(d.schedule_state(day, self.root)['remote_episode_id'], regular_id)
+        self.assertEqual(d.schedule_state(day, self.root, identity)['status'], 'NO_LOCAL_SUBMISSION_FOUND')
+        with sqlite3.connect(self.root / 'publication_ledger.sqlite3') as db:
+            db.execute("INSERT INTO publications(edition_id,story_id,channel,account_ref,status,native_episode_id,target_release_at) VALUES(?,?,'xiaoyuzhou',?,'SCHEDULED',?,?)",
+                       ('extra', 'extra-story', d.ACCOUNT_REF, extra_id, extra_target))
+        self.assertEqual(d.schedule_state(day, self.root)['remote_episode_id'], regular_id)
+        self.assertEqual(d.schedule_state(day, self.root, identity)['remote_episode_id'], extra_id)
+        (self.root / 'podcast_config.json').unlink()
+        self.assertEqual(d.schedule_state(day, self.root)['remote_episode_id'], regular_id)
+
     def test_preflight_denies_duplicate_foreign_date_pending_agreement_or_stale_read(self):
         self.schedule_fixture()
         same_slot = [{'url': self.creator + '/' + self.eid + '/edit', 'release_date': '2030-11-07', 'title': 'another cut'}]
