@@ -39,6 +39,9 @@ VOICE_DISPLAY_NAME = voice_settings.get('display_name', '')
 MONTH_CAP = 30.0
 TTS_RESERVE = 5.0
 ASR_RESERVE = 1.0
+PLUS_MODEL = 'qwen-audio-3.1-tts-plus'
+PLUS_API = 'https://maas.qianwenaiapi.com/api/v1'
+PLUS_CNY_PER_CHAR = 1.4 / 10_000
 FILES = ('script', 'tts_input', 'metadata', 'voice_profile', 'facts')
 ALLOWED_TAGS = ('curious', 'serious', 'excited')
 PROGRAM_ID = destination_settings.get('program_id', '')
@@ -349,12 +352,7 @@ def load_job(manifest, root=ROOT, require_reviews=True):
         if len(set(reviewers)) != 2:
             raise GateError('FACT_AND_EDITOR_REVIEWERS_MUST_DIFFER')
     profile = json.loads(paths['voice_profile'].read_text())
-    if profile.get('model') != owner.MODEL or profile.get('voice_display_name') != VOICE_DISPLAY_NAME:
-        raise GateError('FIXED_OWNER_VOICE_REQUIRED')
-    if profile.get('voice_id', owner.VOICE) != owner.VOICE:
-        raise GateError('FIXED_OWNER_VOICE_REQUIRED')
-    if type(profile.get('rate')) not in (int, float) or profile['rate'] != 1.0:
-        raise GateError('NATIVE_RATE_MUST_BE_ONE')
+    voice = approved_voice(root, profile)
     if type(profile.get('minimum_actual_duration_seconds')) not in (int, float) or not 180 <= profile['minimum_actual_duration_seconds'] <= 300:
         raise GateError('MINIMUM_THREE_MINUTES_REQUIRED')
     if not isinstance(profile.get('instruction'), str) or not 1 <= len(profile['instruction']) <= 230:
@@ -369,15 +367,47 @@ def load_job(manifest, root=ROOT, require_reviews=True):
     metadata = json.loads(paths['metadata'].read_text())
     if not isinstance(metadata.get('title'), str) or not metadata['title'].strip() or len(metadata['title']) > 200 or not isinstance(metadata.get('description'), str) or not metadata['description'].strip() or len(metadata['description']) > 5000:
         raise GateError('PUBLIC_METADATA_REQUIRED')
-    binding_path = root / 'owner_voice_binding.json'
-    if not owner.VOICE or not VOICE_DISPLAY_NAME or not binding_path.is_file():
-        raise GateError('OWNER_VOICE_ACCEPTANCE_REQUIRED')
-    binding = json.loads(binding_path.read_text())
-    if binding.get('owner_audition_accepted') is not True or binding.get('voice_id') != owner.VOICE or binding.get('model') != owner.MODEL:
-        raise GateError('OWNER_VOICE_ACCEPTANCE_REQUIRED')
     return {'job': job, 'manifest': manifest, 'paths': paths, 'hashes': hashes,
             'bundle_sha256': bundle_sha, 'profile': profile, 'plain': plain,
-            'tts': tts, 'metadata': metadata, 'out': manifest.parent}
+            'tts': tts, 'metadata': metadata, 'out': manifest.parent, 'voice': voice}
+
+
+def approved_voice(root, profile):
+    config = publication_config(root)
+    current = {'model': owner.MODEL, 'id': owner.VOICE, 'display_name': VOICE_DISPLAY_NAME,
+               'native_rate': 1.0, **config.get('voice', {})}
+    voice = current if profile.get('model') == current.get('model') else config.get('historical_voice', {})
+    model, voice_id, name = voice.get('model'), voice.get('id'), voice.get('display_name')
+    rate = voice.get('native_rate', 1.0)
+    if (not voice_id or not name or profile.get('model') != model or
+            profile.get('voice_display_name') != name or profile.get('voice_id', voice_id) != voice_id):
+        raise GateError('FIXED_OWNER_VOICE_REQUIRED')
+    allowed_rate = 1.1 if model == PLUS_MODEL else 1.0
+    if type(profile.get('rate')) not in (int, float) or profile['rate'] != rate or rate != allowed_rate:
+        raise GateError('OWNER_NATIVE_RATE_MISMATCH')
+    binding_path = resolve_owned(root, root, voice.get('acceptance_path', 'owner_voice_binding.json'))
+    if not binding_path.is_file():
+        raise GateError('OWNER_VOICE_ACCEPTANCE_REQUIRED')
+    binding_bytes = binding_path.read_bytes()
+    if model == PLUS_MODEL and (profile.get('voice_id') != voice_id or sha(binding_bytes) != voice.get('acceptance_sha256')):
+        raise GateError('OWNER_VOICE_ACCEPTANCE_REQUIRED')
+    binding = json.loads(binding_bytes)
+    if binding.get('owner_audition_accepted') is not True or binding.get('voice_id') != voice_id or binding.get('model') != model:
+        raise GateError('OWNER_VOICE_ACCEPTANCE_REQUIRED')
+    return {'model': model, 'id': voice_id, 'display_name': name, 'rate': allowed_rate}
+
+
+def require_current_voice(job, config):
+    selected = config.get('voice', {})
+    effective = selected.get('effective_release_date')
+    if selected.get('model') == PLUS_MODEL:
+        try:
+            if date.fromisoformat(effective).isoformat() != effective:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise GateError('VALID_OWNER_VOICE_CUTOVER_DATE_REQUIRED') from None
+    if effective and job['job']['release_date'] >= effective and job['voice']['model'] != selected.get('model'):
+        raise GateError('NEW_PRODUCTION_REQUIRES_CURRENT_OWNER_VOICE')
 
 
 def read_db(root):
@@ -483,8 +513,9 @@ def credential():
 
 
 def call_fingerprint(job):
-    return sha(json.dumps({'model': owner.MODEL, 'voice': owner.VOICE, 'bundle': job['bundle_sha256'],
-                           'rate': 1.0, 'instruction': job['profile']['instruction']},
+    voice = job['voice']
+    return sha(json.dumps({'model': voice['model'], 'voice': voice['id'], 'bundle': job['bundle_sha256'],
+                           'rate': voice['rate'], 'instruction': job['profile']['instruction']},
                           ensure_ascii=False, sort_keys=True).encode())
 
 
@@ -501,6 +532,8 @@ def download_audio(url):
 
 
 def tts_once(job, root, key):
+    voice = job['voice']
+    is_plus = voice['model'] == PLUS_MODEL
     receipt_file = job['out'] / 'audio_api_receipt.json'
     raw = job['out'] / 'podcast_raw.wav'
     call_id = 'owner-daily-tts-' + call_fingerprint(job)[:24]
@@ -510,22 +543,29 @@ def tts_once(job, root, key):
             raise GateError('RECORDED_AUDIO_MISSING_OR_CHANGED_NO_RETRY')
         return receipt
     asr_id = 'owner-daily-asr-' + call_fingerprint(job)[:24]
-    details = owner.api(key, '/services/audio/tts/customization', {'model': 'voice-enrollment', 'input': {'action': 'query_voice', 'voice_id': owner.VOICE}})
-    if details.get('output', {}).get('status') != 'OK' or details.get('output', {}).get('target_model') != owner.MODEL:
+    api_options = {'base': PLUS_API} if is_plus else {}
+    details = owner.api(key, '/services/audio/tts/customization', {'model': 'voice-enrollment', 'input': {'action': 'query_voice', 'voice_id': voice['id']}}, **api_options)
+    if details.get('output', {}).get('status') != 'OK' or details.get('output', {}).get('target_model') != voice['model']:
         raise GateError('VOICE_NOT_READY_OR_MODEL_MISMATCH')
     reserve_job(root, call_id, asr_id)
     try:
-        response = owner.api(key, '/services/audio/tts/SpeechSynthesizer', {'model': owner.MODEL, 'input': {
-            'text': job['tts'], 'voice': owner.VOICE, 'format': 'wav', 'sample_rate': 24000,
-            'rate': 1.0, 'volume': 50, 'language_hints': ['zh'], 'instruction': job['profile']['instruction']}})
+        response = owner.api(key, '/services/audio/tts/SpeechSynthesizer', {'model': voice['model'], 'input': {
+            'text': job['tts'], 'voice': voice['id'], 'format': 'wav', 'sample_rate': 24000,
+            'rate': voice['rate'], 'volume': 42 if is_plus else 50, 'language_hints': ['zh'],
+            'instruction': job['profile']['instruction'], **({'pitch': 1.0} if is_plus else {})}}, **api_options)
         usage = response.get('usage', {})
         incoming, outgoing = usage.get('input_tokens'), usage.get('output_tokens')
-        cost = (incoming * 1.5 + outgoing * 12) / 1_000_000 if type(incoming) is int and type(outgoing) is int and min(incoming, outgoing) >= 0 else None
+        characters = usage.get('characters')
+        if is_plus:
+            cost = characters * PLUS_CNY_PER_CHAR if type(characters) is int and characters > 0 else None
+        else:
+            cost = (incoming * 1.5 + outgoing * 12) / 1_000_000 if type(incoming) is int and type(outgoing) is int and min(incoming, outgoing) >= 0 else None
         record_call(root, call_id, status='SYNTHESIZED_DOWNLOAD_PENDING', estimated_cny=cost,
                     input_tokens=incoming, output_tokens=outgoing, request_id=response.get('request_id'))
         receipt = {'call_id': call_id, 'request_id': response.get('request_id'), 'bundle_sha256': job['bundle_sha256'],
-                   'model': owner.MODEL, 'voice_display_name': VOICE_DISPLAY_NAME, 'rate': 1.0,
-                   'usage': {k: usage[k] for k in ('input_tokens', 'output_tokens') if k in usage},
+                   'model': voice['model'], 'voice_display_name': voice['display_name'], 'rate': voice['rate'],
+                   'voice_id': voice['id'],
+                   'usage': {k: usage[k] for k in ('input_tokens', 'output_tokens', 'characters') if k in usage},
                    'calculated_list_price_cny': cost, 'pricing_source': 'https://help.aliyun.com/zh/model-studio/model-pricing',
                    'download_status': 'PENDING', 'public_approval': False}
         # Persist usage before download. Signed URL is consumed only in memory.
@@ -571,7 +611,7 @@ def encode_and_check(job, receipt, ffmpeg, ffprobe, reuse=False):
     if not reuse:
         subprocess.run([ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-i', str(canonical),
                         '-c:a', 'libmp3lame', '-b:a', '128k', '-metadata', 'title=' + job['metadata']['title'],
-                        '-metadata', 'artist=' + VOICE_DISPLAY_NAME, '-metadata', 'album=' + PROGRAM_TITLE, str(mp3)], check=True, capture_output=True)
+                        '-metadata', 'artist=' + job['voice']['display_name'], '-metadata', 'album=' + PROGRAM_TITLE, str(mp3)], check=True, capture_output=True)
     result = json.loads(subprocess.check_output([ffprobe, '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(mp3)]))
     actual = float(result['format']['duration'])
     if actual < minimum or abs(actual - native_duration) > 0.3:
@@ -693,12 +733,14 @@ def prepare(manifest, root=ROOT, live=False, key_provider=credential,
     if budget['unknown_cost_calls']:
         raise GateError('UNKNOWN_MONTHLY_COST_BLOCKS_NEW_CHARGE')
     existing_tts = (job['out'] / 'audio_api_receipt.json').exists()
+    if not existing_tts:
+        require_current_voice(job, publication_config(root))
     if not existing_tts and budget['committed_list_price_cny'] + TTS_RESERVE + ASR_RESERVE > MONTH_CAP:
         raise GateError('MONTHLY_30_CNY_LIMIT')
     if not live:
         return {'status': 'DRY_RUN_READY', 'edition_id': job['job']['edition_id'], 'bundle_sha256': job['bundle_sha256'],
                 **release_times(job['job']['release_date'], publication_config(root),
-                                special_release(publication_config(root), job['job'])), 'voice': VOICE_DISPLAY_NAME, 'rate': 1.0,
+                                special_release(publication_config(root), job['job'])), 'voice': job['voice']['display_name'], 'rate': job['voice']['rate'],
                 'minimum_actual_duration_seconds': job['profile']['minimum_actual_duration_seconds'],
                 'budget': budget, 'charged': False, 'publishes': False}
     cached_asr = (job['out'] / 'asr_receipt.json').exists()
@@ -729,8 +771,8 @@ def prepare(manifest, root=ROOT, live=False, key_provider=credential,
               'version_label': job['job'].get('version_label', job['job']['edition_id']),
               'production_bundle_sha256': job['bundle_sha256'], 'approval_opened_at': now_shanghai().isoformat(),
               'target_program_id': PROGRAM_ID, 'target_program_title': PROGRAM_TITLE, 'review_base_url': REVIEW_BASE_URL,
-              'voice_display_name': VOICE_DISPLAY_NAME,
-              'model': owner.MODEL, 'rate': 1.0, 'minimum_actual_duration_seconds': job['profile']['minimum_actual_duration_seconds'],
+              'voice_display_name': job['voice']['display_name'],
+              'model': job['voice']['model'], 'rate': job['voice']['rate'], 'minimum_actual_duration_seconds': job['profile']['minimum_actual_duration_seconds'],
               'title': job['metadata']['title'], 'description': job['metadata']['description'], 'audio': audio,
               'quality_status': 'TECHNICAL_PASS_PENDING_INDEPENDENT_DELIVERY_REVIEW' if archive_policy else 'TECHNICAL_PASS_PENDING_OWNER_REVIEW',
               'full_transcript_matches': transcript_qc['status'] == 'EXACT_MATCH', 'transcript_qc': transcript_qc,
@@ -743,15 +785,17 @@ def prepare(manifest, root=ROOT, live=False, key_provider=credential,
 
 
 def validate_prepared(job, root, ffprobe, allow_anchor=False):
+    voice = job['voice']
     path = job['out'] / 'prepared_manifest.json'
     prepared = json.loads(path.read_text())
     for key, value in {'story_id': job['job']['story_id'], 'edition_id': job['job']['edition_id'],
                        'release_date': job['job']['release_date'], 'production_bundle_sha256': job['bundle_sha256'],
                        'title': job['metadata']['title'], 'description': job['metadata']['description'],
-                       'target_program_id': PROGRAM_ID}.items():
+                       'target_program_id': PROGRAM_ID, 'model': voice['model'],
+                       'voice_display_name': voice['display_name']}.items():
         if prepared.get(key) != value:
             raise GateError('PREPARED_REVIEWED_METADATA_MISMATCH')
-    if type(prepared.get('rate')) not in (int, float) or prepared['rate'] != 1.0:
+    if type(prepared.get('rate')) not in (int, float) or prepared['rate'] != voice['rate']:
         raise GateError('PREPARED_NATIVE_RATE_FAILED')
     audio = prepared['audio']
     audio_path = (job['out'] / 'podcast.mp3').resolve()
@@ -765,8 +809,9 @@ def validate_prepared(job, root, ffprobe, allow_anchor=False):
     expected_asr = 'owner-daily-asr-' + call_fingerprint(job)[:24]
     raw = job['out'] / 'podcast_raw.wav'
     if (tts.get('call_id') != expected_tts or tts.get('bundle_sha256') != job['bundle_sha256'] or
-            tts.get('model') != owner.MODEL or tts.get('voice_display_name') != VOICE_DISPLAY_NAME or
-            type(tts.get('rate')) not in (int, float) or tts['rate'] != 1.0 or not raw.is_file() or
+            tts.get('model') != voice['model'] or tts.get('voice_display_name') != voice['display_name'] or
+            tts.get('voice_id', voice['id'] if voice['model'] != PLUS_MODEL else None) != voice['id'] or
+            type(tts.get('rate')) not in (int, float) or tts['rate'] != voice['rate'] or not raw.is_file() or
             sha(raw.read_bytes()) != tts.get('audio_sha256')):
         raise GateError('TTS_RECEIPT_BINDING_FAILED')
     if asr.get('call_id') != expected_asr or asr.get('audio_sha256') != audio['sha256']:
@@ -989,7 +1034,7 @@ def live_base_approval(job, prepared, root, current, cli_runner, require_approva
     if (row.get('版本') != expected_label or (require_approval and row.get('审核状态') != ['批准小宇宙发布']) or
             row.get('选题') != job['metadata']['title'] or row.get('发布简介') != job['metadata']['description'] or
             row.get('口播正文', '').strip() != job['plain'] or
-            type(row.get('语速')) not in (int, float) or row['语速'] != 1.0 or
+            type(row.get('语速')) not in (int, float) or row['语速'] != prepared['rate'] or
             type(row.get('时长（秒）')) not in (int, float) or
             abs(row['时长（秒）'] - prepared['audio']['actual_duration_seconds']) > .3):
         raise GateError('LIVE_BASE_STATUS_OR_REVIEWED_CONTENT_MISMATCH')
@@ -1270,6 +1315,7 @@ def publish_check(manifest, root=ROOT, current=None, live_check=False, cli_runne
         return {'status': 'SKIP_UNAPPROVED', 'publish_allowed': False, 'charged': False, **release_times(job['job']['release_date'])}
     prepared = validate_prepared(job, root, ffprobe)
     config = publication_config(root)
+    require_current_voice(job, config)
     policy = config.get('publication_policy', {})
     if policy.get('mode', 'legacy_owner_approval') not in ('legacy_owner_approval', 'archive_after_quality') or policy.get('enabled') is not True:
         raise GateError('PUBLICATION_POLICY_PAUSED_OR_INVALID')
@@ -1308,6 +1354,7 @@ def publish_check(manifest, root=ROOT, current=None, live_check=False, cli_runne
     if existing:
         return existing
     final_time = current if injected_time else now_shanghai()
+    require_current_voice(final_job, publication_config(root))
     recheck_scheduling(root, config, job['job']['release_date'], final_time, active_window, one_time_late, special)
     if one_time_late:
         publication_authority(job, package, package_sha256, root, final_time, authorization, authorization_sha256)

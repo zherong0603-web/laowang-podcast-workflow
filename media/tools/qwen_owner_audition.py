@@ -21,11 +21,12 @@ VOICE = voice.get("id", "")
 BASE = voice.get("api_base", "https://dashscope.aliyuncs.com/api/v1").rstrip("/")
 
 
-def validate_endpoint():
-    parts = urlsplit(BASE)
+def validate_endpoint(base=None):
+    base = BASE if base is None else base
+    parts = urlsplit(base)
     if (parts.scheme != "https" or parts.username or parts.password or parts.query or parts.fragment
             or parts.path != "/api/v1" or parts.port not in (None, 443)
-            or not (parts.hostname or "").endswith(".aliyuncs.com")):
+            or not ((parts.hostname or "").endswith(".aliyuncs.com") or parts.hostname == "maas.qianwenaiapi.com")):
         raise ValueError("EXPECTED_HTTPS_ALIYUN_API_BASE")
 
 
@@ -34,9 +35,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def api(key, path, body):
-    validate_endpoint()
-    request = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), headers={
+def api(key, path, body, *, base=None):
+    base = BASE if base is None else base
+    validate_endpoint(base)
+    request = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={
         'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
     timeout = 180 if path.endswith('/SpeechSynthesizer') else 55
     with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:

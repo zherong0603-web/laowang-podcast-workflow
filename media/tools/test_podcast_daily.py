@@ -69,6 +69,43 @@ class DailySafety(unittest.TestCase):
         with sqlite3.connect(self.root / 'publication_ledger.sqlite3') as db:
             return db.execute('SELECT call_id,status,estimated_cny FROM voice_calls ORDER BY call_id').fetchall()
 
+    def test_plus_voice_uses_bound_audition_rate_and_character_billing(self):
+        old_job = d.load_job(self.manifest, self.root)
+        old_fingerprint = d.call_fingerprint(old_job)
+        new_voice = d.PLUS_MODEL + '-example'
+        binding = self.root / 'selected_voice.json'
+        d.dump(binding, {'owner_audition_accepted': True, 'model': d.PLUS_MODEL, 'voice_id': new_voice})
+        config_path = self.root / 'podcast_config.json'
+        config = json.loads(config_path.read_text())
+        config['historical_voice'] = {'model': d.owner.MODEL, 'id': d.owner.VOICE,
+                                      'display_name': d.VOICE_DISPLAY_NAME, 'native_rate': 1}
+        config['voice'] = {'model': d.PLUS_MODEL, 'id': new_voice, 'display_name': 'Selected demo voice',
+                           'native_rate': 1.1, 'acceptance_path': binding.name,
+                           'acceptance_sha256': d.sha(binding.read_bytes()), 'effective_release_date': '2030-11-07'}
+        d.dump(config_path, config)
+        self.assertEqual(d.call_fingerprint(d.load_job(self.manifest, self.root)), old_fingerprint)
+        with self.assertRaisesRegex(d.GateError, 'CURRENT_OWNER_VOICE'):
+            d.prepare(self.manifest, self.root)
+
+        profile_path = self.out / 'voice_direction.json'
+        profile = json.loads(profile_path.read_text())
+        profile.update(model=d.PLUS_MODEL, voice_id=new_voice, voice_display_name=config['voice']['display_name'], rate=1.1)
+        d.dump(profile_path, profile)
+        self.stage_and_review()
+        job = d.load_job(self.manifest, self.root)
+        replies = [{'output': {'status': 'OK', 'target_model': d.PLUS_MODEL}},
+                   {'request_id': 'synthetic-plus', 'usage': {'characters': 1000},
+                    'output': {'audio': {'url': 'https://synthetic.aliyuncs.com/audio.wav'}}}]
+        with patch.object(d.owner, 'api', side_effect=replies) as api, patch.object(d, 'download_audio', return_value=b'RIFFsynthetic'):
+            receipt = d.tts_once(job, self.root, 'SYNTHETIC_TEST_KEY')
+        request = api.call_args.args[2]
+        self.assertEqual(request['input']['voice'], new_voice)
+        self.assertEqual(request['input']['rate'], 1.1)
+        self.assertEqual(api.call_args.kwargs, {'base': d.PLUS_API})
+        self.assertAlmostEqual(receipt['calculated_list_price_cny'], .14)
+        self.assertEqual(receipt['voice_id'], new_voice)
+        self.assertEqual(len(self.db_rows()), 2)
+
     def raw_wav(self, seconds):
         stream = io.BytesIO()
         with wave.open(stream, 'wb') as out:
