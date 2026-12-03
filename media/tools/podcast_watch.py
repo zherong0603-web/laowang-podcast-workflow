@@ -132,16 +132,18 @@ def inspect(root, slot, now):
 
 def event_for(result, slot, config):
     prod = result['checks']['next_day_production']
-    parts = []
+    program = config.get('destination', {}).get('program_title') or '播客'
+    title = f'《{program}》明早7点还没确认能播'
+    messages = []
     if prod['status'] != 'LOCAL_EVIDENCE_PRESENT':
-        parts.append('尚缺通过质检并归档的完整稿音')
+        messages.append('完整稿音还没核齐。先查稿件和音频，缺什么补什么。')
     if not result['fresh_native_receipt']:
-        parts.append('尚缺本次检查重新打开原单集取得的次晨 07:00 保存回执')
+        messages.append('还没确认小宇宙约好了。先打开后台查有没有保存，查不到就说清卡在哪。')
     if result.get('cloud_error'):
-        parts.append('飞书晚检日期尚未确认回填')
-    title = (config.get('destination', {}).get('program_title') or '播客') + '预约需要跟进'
-    text = (slot.strftime('%m月%d日 %H:%M') + ' 检查，目标为北京时间 ' + result['target'] +
-            ' 07:00。' + '；'.join(parts) + '。先核原单集再恢复。' + config['review']['base_url'])
+        title = f'《{program}》已约上，飞书还没核实'
+        messages.append('小宇宙已保存明早7点的预约。先查飞书原表，有记录就确认，缺记录再补。')
+    text = ('计划播出时间为北京时间 ' + result['target'] + ' 07:00。' +
+            ''.join(messages) + '\n' + config['review']['base_url'])
     return {'checkpoint': slot.strftime('%H:%M'), 'release_date': result['target'],
             'issue_code': 'EVENING_RELEASE_NOT_CONFIRMED', 'title': title, 'message': text,
             **{k: prod[k] for k in ('edition_id', 'base_record_id') if prod.get(k)}}

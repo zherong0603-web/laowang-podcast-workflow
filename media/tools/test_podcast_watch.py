@@ -60,6 +60,18 @@ class EveningTests(unittest.TestCase):
         self.assertNotIn('base_record_id', incident)
         self.assertNotIn('edition_id', incident)
         self.assertIn('稿音', incident['message'])
+        self.assertIn('还没确认小宇宙约好了', incident['message'])
+        self.assertNotIn('已保存', incident['message'])
+
+    def test_confirmed_booking_with_failed_feishu_write_reports_booking_saved(self):
+        with patch.object(watch.daily, 'schedule_state', return_value={}):
+            result = watch.inspect(self.root, self.slot, self.now)
+        result['checks']['next_day_production']['status'] = 'LOCAL_EVIDENCE_PRESENT'
+        result.update(fresh_native_receipt=True, cloud_error='readback pending')
+        incident = watch.event_for(result, self.slot, self.config)
+        self.assertIn('已约上，飞书还没核实', incident['title'])
+        self.assertIn('已保存明早7点的预约', incident['message'])
+        self.assertNotIn('还没确认小宇宙约好了', incident['message'])
 
     def test_requires_same_release_and_actual_observation_after_checkpoint(self):
         self.assertTrue(watch.schedule_ok(self.state, self.prod, self.slot, self.now))
@@ -98,7 +110,7 @@ class EveningTests(unittest.TestCase):
              patch.object(watch, 'export_pulse'):
             report = watch.check(self.root, evening, now, live=True)
         self.assertEqual(report['status'], 'NEEDS_ATTENTION')
-        self.assertIn('飞书晚检', dispatch.call_args.args[0]['message'])
+        self.assertIn('已保存明早7点的预约', dispatch.call_args.args[0]['message'])
 
     def test_unknown_desktop_pulse_names_original_request_only(self):
         watch.export_pulse(self.slot, self.now, 'NEEDS_ATTENTION',
