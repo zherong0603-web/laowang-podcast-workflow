@@ -1947,6 +1947,10 @@ def main():
         result = {'status': 'PLANNED' if manifest.exists() else 'NO_REVIEWED_EDITION_YET', **release_times(args.date, publication_config(ROOT)),
                   'manifest_path': str(manifest), 'manifest_exists': manifest.exists(), 'budget': budget_status(),
                   'charged': False, 'publishes': False}
+        if args.command == 'plan':
+            from editorial_memory import brief
+            with read_db(ROOT) as db:
+                result['editorial_memory'] = brief(ROOT, db, PROGRAM_ID, now_shanghai())
     elif args.command == 'schedule-state':
         result = schedule_state(args.date)
     elif args.command == 'reserve-schedule':
