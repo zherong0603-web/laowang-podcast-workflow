@@ -23,6 +23,12 @@ HELPER = Path('Podcast Alert.app/Contents/MacOS/notification_probe')
 SUPPORT = Path.home() / 'Library/Application Support/PodcastWorkflow/evening-watch'
 
 
+def quiet_hours(now):
+    # Leave a minute for the asynchronous notification helper and client timeout.
+    current = now.astimezone(TZ)
+    return not (10, 0) <= (current.hour, current.minute) < (20, 59)
+
+
 def current_slot(now):
     now = now.astimezone(TZ)
     for hour in reversed(HOURS):
@@ -105,8 +111,14 @@ def primary_outcome(db, nominal, pulse, root, runner):
             'primary_request_id': request, 'visible_banner_verified': False}
 
 
-def tick(root, now, live=False, runner=subprocess.run):
-    start = monotonic()
+def tick(root, now, live=False, runner=subprocess.run, *, clock=None):
+    # The CLI reads wall time again after I/O, including sleep and wake.
+    if clock is None:
+        start = monotonic()
+
+        def clock():
+            return now + timedelta(seconds=monotonic() - start)
+
     now = now.astimezone(TZ)
     slot = current_slot(now)
     out = {'observed_at': now.isoformat(timespec='seconds'), 'external_send_attempted': False}
@@ -141,6 +153,14 @@ def tick(root, now, live=False, runner=subprocess.run):
         attempts = count[0] if count else int(state == 'SUBMISSION_REJECTED')
         if state == 'SYSTEM_RECORD_CONFIRMED' or (state == 'SUBMISSION_REJECTED' and attempts >= 3):
             return {**out, 'status': state, 'visible_banner_verified': False}
+
+        def quiet_result():
+            # A missing heartbeat is evidence, never a delivery receipt. Keep prior failures.
+            db.execute('INSERT OR IGNORE INTO notices VALUES(?,?)', (nominal, 'QUIET_HOURS_MISSING_HEARTBEAT'))
+            return {**out, 'status': 'QUIET_HOURS_MISSING_HEARTBEAT', 'visible_banner_verified': False}
+
+        if quiet_hours(now):
+            return quiet_result()
         rc, settings = read_helper(root, ['--settings'], runner)
         if rc != 0 or settings.get('authorization') != 'authorized' or settings.get('alert_setting') != 2:
             blocked = (rc == 0 and settings.get('authorization') in ('authorized', 'provisional', 'denied', 'notDetermined'))
@@ -148,7 +168,9 @@ def tick(root, now, live=False, runner=subprocess.run):
             mark(db, nominal, state)
             return {**out, 'status': state, 'authorization': settings.get('authorization')}
         # Preflight may take several seconds. Recheck the pulse immediately before claiming.
-        current = now + timedelta(seconds=monotonic() - start)
+        current = clock()
+        if quiet_hours(current):
+            return quiet_result()
         if current_slot(current) != slot:
             return {**out, 'status': 'CHECKPOINT_EXPIRED_DURING_PREFLIGHT'}
         handled = primary_outcome(db, nominal, heartbeat(root, slot, current), root, runner)
@@ -158,6 +180,21 @@ def tick(root, now, live=False, runner=subprocess.run):
         mark(db, nominal, 'SUBMISSION_STARTED')
         title = '播客晚间检查缺少回执'
         message = slot.strftime('%m月%d日 %H:%M') + ' 的检查尚无核验或通知回执。请查看次晨 07:00 单集的预约状态。'
+        current = clock()
+        if quiet_hours(current) or current_slot(current) != slot:
+            # The durable claim can cross 21:00. Undo only our unsent claim, never a receipt.
+            db.execute('BEGIN IMMEDIATE')
+            removed = db.execute("DELETE FROM notices WHERE nominal=? AND state='SUBMISSION_STARTED'", (nominal,))
+            if removed.rowcount:
+                if state:
+                    db.execute('INSERT INTO notices VALUES(?,?)', (nominal, state))
+                if count:
+                    db.execute('UPDATE submission_counts SET attempts=? WHERE nominal=?', (attempts, nominal))
+                else:
+                    db.execute('DELETE FROM submission_counts WHERE nominal=?', (nominal,))
+            if quiet_hours(current):
+                return quiet_result()
+            return {**out, 'status': 'CHECKPOINT_EXPIRED_DURING_PREFLIGHT'}
         rc, reply = read_helper(root, ['--send', request_id, title, message], runner)
         state = 'SUBMISSION_STARTED'
         if rc == 0 and reply.get('request_id') == request_id and reply.get('submission_accepted') is True:
@@ -192,7 +229,7 @@ def main():
     args = parser.parse_args()
     now = datetime.now(TZ)
     try:
-        result = tick(SUPPORT, now, args.live)
+        result = tick(SUPPORT, now, args.live, clock=lambda: datetime.now(TZ))
     except (sqlite3.Error, OSError, ValueError) as error:
         result = {'status': 'SENTINEL_ERROR', 'observed_at': now.isoformat(), 'error_class': type(error).__name__}
     if args.live:

@@ -5,18 +5,18 @@
     {
       "id": "check_time",
       "type": "TimerTrigger",
-      "title": "北京时间每天21:20",
+      "title": "北京时间每天20:30",
       "next": "read_stamp",
       "data": {
         "rule": "DAILY",
-        "start_time": "{{FIRST_DATE_YYYY_MM_DD}} 21:20",
+        "start_time": "{{FIRST_DATE_YYYY_MM_DD}} 20:30",
         "is_never_end": true
       }
     },
     {
       "id": "read_stamp",
       "type": "FindRecordAction",
-      "title": "查本晚21点实核凭据",
+      "title": "查当晚已核实的预约",
       "next": "route_result",
       "data": {
         "table_name": "{{TABLE_NAME}}",
@@ -112,7 +112,7 @@
         "content": [
           {
             "value_type": "text",
-            "value": "今晚9点20分，飞书表里还没有今晚的预约核对结果。接下来查小宇宙后台：约上了就补记；还没约上就写清卡在哪一步。最新结果看飞书原表。"
+            "value": "晚上8点半，表里还没有今天傍晚核对预约的记录。可能漏了检查，也可能没约上。晚上9点后台会继续查，夜里不发消息。"
           }
         ],
         "btn_list": [

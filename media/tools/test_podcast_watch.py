@@ -29,6 +29,24 @@ class EveningTests(unittest.TestCase):
                       'release_at': '2030-04-27T07:00:00+08:00', 'remote_episode_id': 'remote',
                       'receipt_observed_at': self.now.isoformat()}
 
+    def test_morning_checkpoint_waits_until_ten(self):
+        morning = self.slot.replace(hour=10)
+        early = morning - timedelta(minutes=1)
+        self.assertEqual(watch.role(early, early)['wait_seconds'], 60)
+        self.assertEqual(watch.role(early, morning)['checkpoint'], '10:00')
+        self.assertEqual(watch.role(early, morning + timedelta(minutes=35))['status'], 'MISSED_CHECKPOINT')
+
+    def test_missing_previous_evening_is_logged_without_stale_delivery(self):
+        morning = self.slot.replace(hour=10) + timedelta(days=1)
+        with patch.object(watch.daily, 'publication_config', return_value=self.config), \
+             patch.object(watch.alerts, 'dispatch') as send, patch.object(watch, 'inspect') as inspect:
+            for live in (False, True, True):
+                report = watch.check(self.root, self.slot, morning, live, watchdog=True)
+                self.assertEqual(report['status'], 'MISSED_CHECKPOINT')
+                self.assertEqual(bool(watch.previous(self.root, self.slot)), live)
+            send.assert_not_called()
+            inspect.assert_not_called()
+
     def test_early_utc_trigger_waits_until_beijing_slot(self):
         trigger = (self.slot - timedelta(minutes=3)).astimezone(timezone.utc)
         self.assertEqual(watch.role(trigger, trigger)['wait_seconds'], 180)
@@ -97,7 +115,12 @@ class EveningTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index('--format') + 1], 'json')
 
     def test_cloud_timeout_does_not_suppress_alert(self):
-        evening = self.slot.replace(hour=21)
+        for hour in (18, 21):
+            with self.subTest(hour=hour):
+                self.check_cloud_timeout(hour)
+
+    def check_cloud_timeout(self, hour):
+        evening = self.slot.replace(hour=hour)
         now = evening + timedelta(minutes=1)
         data = {'next_ok': True, 'checks': {'next_day_production': self.prod},
                 'fresh_native_receipt': True, 'state': dict(self.state, receipt_observed_at=now.isoformat()),

@@ -1,6 +1,7 @@
 """Offline delivery contract tests. No production notifications are sent."""
 import concurrent.futures
 import contextlib
+from datetime import datetime
 import io
 import hashlib
 import os
@@ -18,6 +19,10 @@ import podcast_alert as alert
 
 class AlertTests(unittest.TestCase):
     def setUp(self):
+        clock = mock.patch.object(alert, 'datetime', wraps=datetime)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.clock.now.return_value = datetime(2026, 12, 14, 12, tzinfo=alert.TZ)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -53,6 +58,92 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(self.argv, [])
         with sqlite3.connect(self.root / 'publication_ledger.sqlite3') as db:
             self.assertEqual(db.execute('SELECT count(*) FROM events').fetchone()[0], 0)
+
+    def test_quiet_hours_are_local_and_never_consume_daytime_delivery(self):
+        for day, hour, minute, second in [(11, 20, 59, 0), (11, 21, 0, 0), (12, 0, 0, 0), (12, 9, 59, 59), (14, 7, 0, 0)]:
+            self.clock.now.return_value = datetime(2026, 12, day, hour, minute, second, tzinfo=alert.TZ)
+            result = self.send(live=True, resume_permission=True)
+            self.clock.now.assert_called_with(alert.TZ)
+            self.assertEqual(result['status'], 'QUIET_HOURS')
+            self.assertFalse(result['external_send'])
+            for channel in alert.CHANNELS:
+                self.assertEqual(result['channels'][channel]['state'], 'QUIET_HOURS')
+                self.assertFalse(result['channels'][channel]['dispatch_started'])
+        self.assertEqual(self.argv, [])
+        with alert.connect(self.root) as db:
+            for channel in alert.CHANNELS:
+                self.assertIsNone(alert.latest(db, alert.fingerprint(self.event), channel))
+            kinds = {row[0] for row in db.execute('SELECT event_type FROM events')}
+            self.assertEqual(kinds, {'PODCAST_ALERT_QUIET_HOURS'})
+        self.clock.now.return_value = datetime(2026, 12, 14, 10, tzinfo=alert.TZ)
+        self.assertEqual(self.send(live=True)['channels']['feishu']['state'], 'SENT')
+        self.clock.now.return_value = datetime(2026, 12, 14, 21, tzinfo=alert.TZ)
+        self.assertEqual(self.send(live=True)['status'], 'QUIET_HOURS')
+        self.clock.now.return_value = datetime(2026, 12, 15, 10, tzinfo=alert.TZ)
+        self.assertTrue(self.send(live=True)['channels']['feishu']['deduplicated'])
+        self.assertEqual(len(self.argv), 2)
+
+    def test_boundary_between_channels_keeps_original_desktop_receipt(self):
+        self.clock.now.return_value = datetime(2026, 12, 14, 20, 58, 59, tzinfo=alert.TZ)
+        def run(argv, **kwargs):
+            self.clock.now.return_value = datetime(2026, 12, 14, 21, tzinfo=alert.TZ)
+            return self.runner(argv, **kwargs)
+        result = alert.dispatch(self.event, self.config, root=self.root, live=True, runner=run)
+        self.assertEqual(result['status'], 'PARTIAL_QUIET_HOURS')
+        self.assertTrue(result['external_send'])
+        self.assertEqual(result['channels']['feishu']['state'], 'QUIET_HOURS')
+        self.assertEqual([a[0] for a in self.argv], ['osascript'])
+        self.clock.now.return_value = datetime(2026, 12, 15, 10, tzinfo=alert.TZ)
+        self.send(live=True)
+        self.assertEqual([a[0] for a in self.argv], ['osascript', 'lark-cli'])
+
+    def test_morning_digest_cli_quiet_exit_and_10am_deduplication(self):
+        self.event['checkpoint'] = '10:00'
+        event_path = self.root / 'event.json'
+        event_path.write_text(json.dumps(self.event))
+        (self.root / 'podcast_config.json').write_text(json.dumps(self.config))
+        original_dispatch = alert.dispatch
+        def dispatch(event, config, **kwargs):
+            return original_dispatch(event, config, root=self.root, runner=self.runner, **kwargs)
+        output = io.StringIO()
+        self.clock.now.return_value = datetime(2026, 12, 14, 9, 59, 59, tzinfo=alert.TZ)
+        with mock.patch.object(alert, 'ROOT', self.root), mock.patch.object(alert, 'dispatch', side_effect=dispatch), \
+             mock.patch('sys.argv', ['podcast_alert.py', '--event', str(event_path), '--live']), contextlib.redirect_stdout(output):
+            self.assertEqual(alert.main(), 0)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'QUIET_HOURS')
+        self.assertEqual(self.argv, [])
+        self.clock.now.return_value = datetime(2026, 12, 14, 10, tzinfo=alert.TZ)
+        self.assertTrue(self.send(live=True)['external_send'])
+        self.assertFalse(self.send(live=True)['external_send'])
+        self.assertEqual(len(self.argv), 2)
+
+    def test_boundary_during_native_settings_stops_before_send(self):
+        self.config['notifications']['desktop'] = {'backend': 'native', 'executable': '/tmp/fake-notification'}
+        def run(argv, **kwargs):
+            self.argv.append(argv)
+            self.clock.now.return_value = datetime(2026, 12, 14, 21, tzinfo=alert.TZ)
+            return subprocess.CompletedProcess(argv, 0, '{"authorization":"authorized","alert_setting":2}', '')
+        result = alert.dispatch(self.event, self.config, root=self.root, live=True, runner=run)
+        self.assertEqual(result['status'], 'QUIET_HOURS')
+        self.assertFalse(result['external_send'])
+        self.assertEqual(self.argv, [['/tmp/fake-notification', '--settings']])
+
+    def test_boundary_while_persisting_start_does_not_leave_unknown_submission(self):
+        persist = alert.persist
+        def delayed(root, kind, record):
+            persist(root, kind, record)
+            if record.get('dispatch_started'):
+                self.clock.now.return_value = datetime(2026, 12, 14, 21, tzinfo=alert.TZ)
+        with mock.patch.object(alert, 'persist', side_effect=delayed):
+            result = self.send(live=True)
+        self.assertEqual(result['status'], 'QUIET_HOURS')
+        self.assertFalse(result['external_send'])
+        checked = alert.reconcile(self.event, self.config, root=self.root, runner=self.runner, live=True)
+        self.assertEqual(checked['channels']['desktop']['state'], 'QUIET_HOURS')
+        self.assertEqual(self.argv, [])
+        self.clock.now.return_value = datetime(2026, 12, 15, 10, tzinfo=alert.TZ)
+        self.assertEqual(self.send(live=True)['channels']['desktop']['attempt'], 1)
+        self.assertEqual(len(self.argv), 2)
 
     def test_dedup_does_not_dispatch_same_issue_or_changed_prose_twice(self):
         first = self.send(live=True)

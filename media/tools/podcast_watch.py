@@ -13,7 +13,7 @@ import podcast_daily as daily
 
 ROOT, TZ = daily.ROOT, daily.TZ
 EVENING = (17, 18, 21)
-MAIN = ((6, 0), (7, 0), (15, 0), (17, 0), (18, 0), (21, 0))
+MAIN = ((6, 0), (7, 0), (10, 0), (15, 0), (17, 0), (18, 0), (21, 0))
 AUDIT = 'PODCAST_EVENING_CHECK'
 STAMP = '次晨预约实核日'
 
@@ -184,12 +184,16 @@ def check(root, slot, now, live, watchdog=False):
     if now < slot or slot.hour not in EVENING or slot.minute or slot.second or slot.microsecond:
         return {'status': 'NOT_DUE'}
     old = previous(root, slot)
-    if watchdog and slot.date() < now.date() and old:
-        return old
+    if watchdog and slot.date() < now.date():
+        # A missed evening is historical. Recheck today's release separately at 10.
+        if old:
+            return old
+        gaps(root, [slot], now, live)
+        return previous(root, slot) or {'status': 'MISSED_CHECKPOINT', 'nominal': slot.isoformat()}
     if watchdog and old.get('status') in ('VERIFIED', 'RECOVERED_LATE') and not old.get('recovery_pending'):
         return old
     result = inspect(root, slot, now)
-    if result['next_ok'] and slot.hour == 21 and live and slot.date() == now.date():
+    if result['next_ok'] and slot.hour in (18, 21) and live and slot.date() == now.date():
         try:
             cloud_stamp(root, result['checks']['next_day_production'], now, config)
         except (KeyError, ValueError, daily.GateError, OSError, subprocess.SubprocessError) as error:

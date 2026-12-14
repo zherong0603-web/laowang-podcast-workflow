@@ -1,6 +1,6 @@
 """Offline contracts for the independently installed desktop checkpoint sentinel."""
 import concurrent.futures
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -37,7 +37,7 @@ class SentinelTests(unittest.TestCase):
         return subprocess.CompletedProcess(argv, 0, json.dumps(response), '')
 
     def tick(self, now=None, **kwargs):
-        return sentinel.tick(self.root, now or self.now, live=True, runner=kwargs.get('runner', self.runner))
+        return sentinel.tick(self.root, now or self.now, live=True, runner=kwargs.pop('runner', self.runner), **kwargs)
 
     def pulse(self, **fields):
         path = self.root / 'heartbeats' / '2030-04-26-1700.json'
@@ -53,6 +53,75 @@ class SentinelTests(unittest.TestCase):
         self.assertEqual(self.tick(self.start)['status'], 'NO_DUE_CHECKPOINT')
         self.assertEqual(self.calls, [])
         self.assertFalse((self.root / 'sentinel.sqlite3').exists())
+
+    def test_quiet_window_is_daily_in_shanghai(self):
+        for day in range(7):
+            for hour, minute, second, quiet in [(20, 58, 59, False), (20, 59, 0, True), (21, 0, 0, True),
+                    (23, 59, 59, True), (0, 0, 0, True), (9, 59, 59, True), (10, 0, 0, False)]:
+                local = (self.start + timedelta(days=day)).replace(hour=hour, minute=minute, second=second)
+                self.assertEqual(sentinel.quiet_hours(local.astimezone(timezone.utc)), quiet, local)
+
+    def test_quiet_missing_pulse_persists_without_claim_or_replay(self):
+        slot = self.start.replace(hour=21)
+        for now in (slot + timedelta(minutes=10), slot.replace(hour=23, minute=59)):
+            result = self.tick(now.astimezone(timezone.utc))
+            self.assertEqual(result['status'], 'QUIET_HOURS_MISSING_HEARTBEAT')
+            self.assertFalse(result['external_send_attempted'])
+            self.assertFalse(result['visible_banner_verified'])
+        for hour in (0, 9, 10):
+            self.assertEqual(self.tick(slot.replace(day=27, hour=hour))['status'], 'NO_DUE_CHECKPOINT')
+        with sqlite3.connect(self.root / 'sentinel.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT * FROM notices').fetchall(),
+                             [(slot.isoformat(), 'QUIET_HOURS_MISSING_HEARTBEAT')])
+            self.assertEqual(db.execute('SELECT * FROM submission_counts').fetchall(), [])
+        self.assertEqual(self.calls, [])
+        (self.root / 'heartbeats' / '2030-04-26-2100.json').write_text(json.dumps({
+            'nominal': slot.isoformat(), 'observed_at': now.isoformat(), 'status': 'VERIFIED'}))
+        self.assertEqual(self.tick(now)['primary_status'], 'VERIFIED')
+        self.assertEqual(self.calls, [])
+
+    def test_quiet_hours_can_verify_existing_request_without_resending(self):
+        slot = self.start.replace(hour=21)
+        now = slot + timedelta(minutes=10)
+        (self.root / 'heartbeats' / '2030-04-26-2100.json').write_text(json.dumps({
+            'nominal': slot.isoformat(), 'observed_at': now.isoformat(), 'status': 'NOTIFIED_UNKNOWN',
+            'channel': 'desktop', 'request_id': 'podcast-existing'}))
+        self.recorded = True
+        self.assertEqual(self.tick(now)['status'], 'PRIMARY_SYSTEM_RECORD_CONFIRMED')
+        self.assertEqual(self.calls, [['--verify-delivered', 'podcast-existing']])
+
+    def test_crossing_cutoff_during_settings_or_claim_does_not_send(self):
+        for day, readbacks in [(26, 1), (27, 2)]:
+            before = self.start.replace(day=day, hour=20, minute=58, second=59)
+            times = iter([before] * (readbacks - 1) + [before + timedelta(seconds=1)])
+            result = self.tick(before, clock=lambda: next(times))
+            self.assertEqual(result['status'], 'QUIET_HOURS_MISSING_HEARTBEAT')
+            self.assertFalse(result['external_send_attempted'])
+        self.assertEqual(self.calls, [['--settings']] * 2)
+        with sqlite3.connect(self.root / 'sentinel.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT state FROM notices').fetchall(),
+                             [('QUIET_HOURS_MISSING_HEARTBEAT',)] * 2)
+            self.assertEqual(db.execute('SELECT * FROM submission_counts').fetchall(), [])
+
+    def test_existing_failure_and_attempt_count_survive_quiet_hours(self):
+        before = self.start.replace(hour=20, minute=58, second=59)
+        after = before + timedelta(seconds=61)
+        evening = after + timedelta(minutes=10)
+        self.tick(evening)
+        db_path = self.root / 'sentinel.sqlite3'
+        with sqlite3.connect(db_path) as db:
+            for hour in (18, 21):
+                nominal = self.start.replace(hour=hour).isoformat()
+                db.execute("INSERT OR REPLACE INTO notices VALUES(?, 'SUBMISSION_REJECTED')", (nominal,))
+                db.execute('INSERT INTO submission_counts VALUES(?, 1)', (nominal,))
+        times = iter([before, after])
+        for instant in (before, evening):
+            result = self.tick(instant, clock=lambda: next(times))
+            self.assertEqual(result['status'], 'QUIET_HOURS_MISSING_HEARTBEAT')
+        with sqlite3.connect(db_path) as db:
+            self.assertEqual(db.execute('SELECT state FROM notices').fetchall(), [('SUBMISSION_REJECTED',)] * 2)
+            self.assertEqual(db.execute('SELECT attempts FROM submission_counts').fetchall(), [(1,)] * 2)
+        self.assertEqual(self.calls, [['--settings']])
 
     def test_old_future_wrong_slot_feishu_only_and_no_receipt_cannot_suppress(self):
         for fields in [{'observed_at': (self.start - timedelta(days=1)).isoformat()},

@@ -31,6 +31,16 @@ class AlertError(ValueError):
     pass
 
 
+class QuietHours(Exception):
+    """The send window closed before a provider was called."""
+
+
+def quiet_hours():
+    # Leave a minute for the asynchronous notification helper and client timeout.
+    current = datetime.now(TZ)
+    return not (10, 0) <= (current.hour, current.minute) < (20, 59)
+
+
 def normalize(event, default_program=LOCAL_PROGRAM_ID):
     if not isinstance(event, dict):
         raise AlertError('EVENT_OBJECT_REQUIRED')
@@ -44,7 +54,7 @@ def normalize(event, default_program=LOCAL_PROGRAM_ID):
         raise AlertError('PROGRAM_ID_REQUIRED')
     event['program_id'] = program.strip()
     checkpoint = event['checkpoint'].strip().lower()
-    hour = re.fullmatch(r'(0?[67]|15|17|18|21)(?::?00|点)?', checkpoint)
+    hour = re.fullmatch(r'(0?[67]|10|15|17|18|21)(?::?00|点)?', checkpoint)
     if hour:
         checkpoint = f'{int(hour[1]):02d}:00'
     elif checkpoint != 'owner_incident':
@@ -183,7 +193,7 @@ def reserve(root, event, channel, notifications, resume_permission=False, defaul
                 append(db, 'RESULT', previous)
             state = previous['state']
             attempt = previous.get('attempt', 1)
-            abandoned = state == 'RESERVED' and previous.get('dispatch_started') is False
+            abandoned = state in ('RESERVED', 'QUIET_HOURS') and previous.get('dispatch_started') is False
             proven = previous.get('proven_unsubmitted') is True
             # Legacy preflight and exec ENOENT are also positive evidence of no submission.
             proven = proven or state == 'FAILED' and (previous.get('dispatch_started') is False or
@@ -213,6 +223,21 @@ def persist(root, kind, record):
     with connect(root, writable=True) as db:
         db.execute('BEGIN IMMEDIATE')
         append(db, kind, record)
+
+
+def record_quiet(root, event, channel, reservation):
+    # A normal quiet check must never replace a prior receipt or start a retry.
+    record = {'event_key': fingerprint(event), 'channel': channel, 'event': event,
+              'state': 'QUIET_HOURS', 'dispatch_started': False}
+    with connect(root, writable=True) as db:
+        db.execute('BEGIN IMMEDIATE')
+        if reservation:
+            # The window closed after reservation. Keep this attempt reusable.
+            append(db, 'RESULT', {**reservation, 'state': 'QUIET_HOURS', 'dispatch_started': False})
+        if not db.execute('SELECT 1 FROM events WHERE event_type=? AND evidence=? LIMIT 1',
+                          (PREFIX + 'QUIET_HOURS', json.dumps(record, ensure_ascii=False))).fetchone():
+            append(db, 'QUIET_HOURS', record)
+    return record
 
 
 def envelope(result):
@@ -332,6 +357,10 @@ def summary(channels):
             'RECORDED_IN_NOTIFICATION_CENTER_NOT_PROVEN_VISIBLE'}
     if all(s in good for s in states):
         return 'DISPATCH_RECORDED_VISIBILITY_UNPROVEN'
+    if all(s == 'QUIET_HOURS' for s in states):
+        return 'QUIET_HOURS'
+    if all(s in good or s == 'QUIET_HOURS' for s in states):
+        return 'PARTIAL_QUIET_HOURS'
     if any(s in good for s in states):
         return 'PARTIAL_FAILURE'
     return 'UNRESOLVED'
@@ -395,12 +424,15 @@ def dispatch(event, config, root=ROOT, runner=subprocess.run, live=False, resume
     channels = {}
     external_send = False
     for channel in CHANNELS:
-        error = channel_config_error(notifications, channel)
-        if error:
-            channels[channel] = {'state': 'BLOCKED_CONFIG', 'reason': error}
-            continue
         record = None
         try:
+            if quiet_hours():
+                channels[channel] = record_quiet(root, event, channel, None)
+                continue
+            error = channel_config_error(notifications, channel)
+            if error:
+                channels[channel] = {'state': 'BLOCKED_CONFIG', 'reason': error}
+                continue
             with channel_lock(root, channel) as acquired:
                 if not acquired:
                     channels[channel] = {'state': 'CHANNEL_BUSY', 'external_send': False}
@@ -409,10 +441,18 @@ def dispatch(event, config, root=ROOT, runner=subprocess.run, live=False, resume
                 if claimed:
                     def started():
                         nonlocal external_send
+                        if quiet_hours():
+                            raise QuietHours
                         record['dispatch_started'] = True
                         persist(root, 'RESULT', record)
+                        if quiet_hours():
+                            raise QuietHours
                         external_send = True
-                    record = deliver(record, notifications, runner, started)
+                    try:
+                        record = deliver(record, notifications, runner, started)
+                    except QuietHours:
+                        channels[channel] = record_quiet(root, event, channel, record)
+                        continue
                     persist(root, 'RESULT', record)
                 channels[channel] = record
         except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
@@ -515,7 +555,8 @@ def main():
         kwargs = {'resume_permission': args.resume_permission} if args.command == 'dispatch' else {}
         result = operation(event, config, live=args.live, **kwargs)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0 if result['status'] in {'DRY_RUN', 'DISABLED', 'DISPATCH_RECORDED_VISIBILITY_UNPROVEN'} else 2
+        return 0 if result['status'] in {'DRY_RUN', 'DISABLED', 'QUIET_HOURS', 'PARTIAL_QUIET_HOURS',
+                                         'DISPATCH_RECORDED_VISIBILITY_UNPROVEN'} else 2
     except (AlertError, ValueError, TypeError, KeyError, sqlite3.Error, OSError):
         print(json.dumps({'status': 'ALERT_BLOCKED_INVALID_EVENT_CONFIG_OR_LEDGER',
                           'external_send': 'UNKNOWN' if args.live and args.command == 'dispatch' else False,
