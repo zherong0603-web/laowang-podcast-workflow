@@ -20,3 +20,5 @@
 !media/templates/macos/evening-watch.plist.in
 !docs/alerts.md
 !media/templates/feishu/evening-watch.json
+!media/tools/narration_pause.py
+!media/tools/test_narration_pause.py
