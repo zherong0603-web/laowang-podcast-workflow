@@ -83,6 +83,14 @@ def channel_config_error(notifications, channel):
             value = notifications.get(field)
             if not isinstance(value, str) or not re.fullmatch(prefix + r'[A-Za-z0-9]+', value):
                 return field.upper() + '_REQUIRED'
+        mode = notifications.get('feishu_target', 'direct')
+        if mode not in ('direct', 'private_group'):
+            return 'INVALID_FEISHU_TARGET'
+        if 'previous_dm_chat_id' in notifications:
+            old = notifications['previous_dm_chat_id']
+            if (mode != 'private_group' or not isinstance(old, str) or
+                    not re.fullmatch(r'oc_[A-Za-z0-9]+', old) or old == notifications['feishu_chat_id']):
+                return 'INVALID_PREVIOUS_DM_BINDING'
     else:
         desktop = notifications.get('desktop') or {}
         if not isinstance(desktop, dict):
@@ -142,6 +150,8 @@ def channel_lock(root, channel):
 def binding_matches(record, notifications, channel):
     if channel == 'desktop':
         return record.get('desktop_binding') == notifications.get('desktop')
+    if record.get('feishu_target', 'direct') != notifications.get('feishu_target', 'direct'):
+        return False
     fields = ('owner_open_id', 'feishu_identity', 'feishu_chat_id', 'feishu_app_id')
     # v1 fixed owner + bot, before app and chat were stored. Use the validated
     # configuration to strengthen original receipt verification on migration.
@@ -193,7 +203,7 @@ def reserve(root, event, channel, notifications, resume_permission=False, defaul
                 append(db, 'RESULT', previous)
             state = previous['state']
             attempt = previous.get('attempt', 1)
-            abandoned = state in ('RESERVED', 'QUIET_HOURS') and previous.get('dispatch_started') is False
+            abandoned = state in ('RESERVED', 'QUIET_HOURS', 'GROUP_CHECK_BLOCKED') and previous.get('dispatch_started') is False
             proven = previous.get('proven_unsubmitted') is True
             # Legacy preflight and exec ENOENT are also positive evidence of no submission.
             proven = proven or state == 'FAILED' and (previous.get('dispatch_started') is False or
@@ -215,6 +225,7 @@ def reserve(root, event, channel, notifications, resume_permission=False, defaul
                       'idempotency_key': 'podcast-' + key[:40]}
             if channel == 'feishu':
                 record.update({k: notifications[k] for k in ('owner_open_id', 'feishu_identity', 'feishu_app_id', 'feishu_chat_id')})
+                record['feishu_target'] = notifications.get('feishu_target', 'direct')
         append(db, 'RESERVED', record)
     return record, True
 
@@ -288,6 +299,45 @@ def native_delivery(record, desktop, runner, started):
             'reason': 'NATIVE_SEND_NOT_VERIFIED'}
 
 
+def private_group_verified(notifications, runner=subprocess.run):
+    """Read the current membership before each private group delivery. Never fall back to DM."""
+    if (notifications.get('enabled') is not True or notifications.get('feishu_target') != 'private_group'
+            or channel_config_error(notifications, 'feishu')):
+        return False
+    chat = notifications['feishu_chat_id']
+    owner, app = notifications['owner_open_id'], notifications['feishu_app_id']
+
+    def read(*args):
+        result = invoke(['lark-cli', 'im', *args, '--chat-id', chat, '--as', 'bot'], runner)
+        body = envelope(result)
+        if (result.returncode or body.get('ok') is not True or body.get('identity') != 'bot'
+                or not isinstance(body.get('data'), dict)):
+            return {}
+        return body['data']
+
+    try:
+        identity = invoke(['lark-cli', 'auth', 'status', '--json'], runner)
+        if identity.returncode or envelope(identity).get('appId') != app:
+            return False
+        info = read('chats', 'get', '--user-id-type', 'open_id')
+        if (info.get('chat_type') != 'private' or info.get('chat_mode') != 'group'
+                or info.get('external') is not False or info.get('chat_status') != 'normal'
+                or info.get('owner_id_type') != 'open_id' or info.get('owner_id') != owner
+                or str(info.get('agent_count')) != '0' or str(info.get('bot_count')) != '1'
+                or str(info.get('user_count')) != '1'):
+            return False
+        members = read('+chat-members-list', '--member-id-type', 'open_id', '--page-all')
+        users, bots = members.get('users'), members.get('bots')
+        return (members.get('chat_id') == chat and members.get('has_more') is False
+                and not members.get('truncations') and members.get('user_total') == 1
+                and members.get('bot_total') == 1 and isinstance(users, list) and len(users) == 1
+                and isinstance(bots, list) and len(bots) == 1 and isinstance(users[0], dict)
+                and users[0].get('member_id') == owner and isinstance(bots[0], dict)
+                and bots[0].get('app_id') == app)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def deliver(record, notifications, runner, started):
     event = record['event']
     if record['channel'] == 'desktop' and notifications['desktop']['backend'] == 'native':
@@ -295,7 +345,14 @@ def deliver(record, notifications, runner, started):
     if record['channel'] == 'desktop':
         argv = ['osascript', '-e', SCRIPT, '--', event['message'], event['title'], notifications['desktop']['sound']]
     else:
-        argv = ['lark-cli', 'im', '+messages-send', '--as', 'bot', '--user-id', record['owner_open_id'],
+        if notifications.get('feishu_target') == 'private_group':
+            if not private_group_verified(notifications, runner):
+                return {**record, 'state': 'GROUP_CHECK_BLOCKED', 'proven_unsubmitted': True,
+                        'reason': 'PRIVATE_GROUP_NOT_VERIFIED'}
+            target = ['--chat-id', record['feishu_chat_id']]
+        else:
+            target = ['--user-id', record['owner_open_id']]
+        argv = ['lark-cli', 'im', '+messages-send', '--as', 'bot', *target,
                 '--text', event['message'], '--idempotency-key', record['idempotency_key']]
     started()
     try:
@@ -470,6 +527,11 @@ def dispatch(event, config, root=ROOT, runner=subprocess.run, live=False, resume
 
 def reconcile_record(record, channel, notifications, root, event, runner):
     record = original_outcome(record)
+    # A migration permits reading the original DM receipt only. Never retry across chats.
+    if (channel == 'feishu' and notifications.get('feishu_target') == 'private_group'
+            and notifications.get('previous_dm_chat_id') and record.get('feishu_target', 'direct') == 'direct'):
+        notifications = {**notifications, 'feishu_target': 'direct',
+                         'feishu_chat_id': notifications['previous_dm_chat_id']}
     if not binding_matches(record, notifications, channel):
         return {**record, 'state': 'BINDING_MISMATCH', 'deduplicated': True}
     if channel == 'desktop':
@@ -549,15 +611,22 @@ def reconcile(event, config, root=ROOT, runner=subprocess.run, live=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['dispatch', 'reconcile'], nargs='?', default='dispatch')
-    parser.add_argument('--event', type=Path, required=True)
+    parser.add_argument('command', choices=['dispatch', 'reconcile', 'check-group'], nargs='?', default='dispatch')
+    parser.add_argument('--event', type=Path)
     parser.add_argument('--live', action='store_true')
     parser.add_argument('--resume-permission', action='store_true', help='Resume an original native permission block only.')
     args = parser.parse_args()
     try:
-        event = json.loads(args.event.read_text())
+        if args.command != 'check-group' and not args.event:
+            parser.error('--event is required for dispatch and reconcile')
         from podcast_daily import publication_config
         config = publication_config(ROOT)
+        if args.command == 'check-group':
+            target = config.get('notifications', {})
+            verified = args.live and not quiet_hours() and private_group_verified(target) and not quiet_hours()
+            print(json.dumps({'verified': verified, 'chat_id': target.get('feishu_chat_id') if verified else None}))
+            return 0 if verified else 2
+        event = json.loads(args.event.read_text())
         operation = reconcile if args.command == 'reconcile' else dispatch
         kwargs = {'resume_permission': args.resume_permission} if args.command == 'dispatch' else {}
         result = operation(event, config, live=args.live, **kwargs)

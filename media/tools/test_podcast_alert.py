@@ -47,6 +47,96 @@ class AlertTests(unittest.TestCase):
     def send(self, **kwargs):
         return alert.dispatch(self.event, self.config, root=self.root, runner=self.runner, **kwargs)
 
+    def group_setup(self):
+        self.config['notifications'].update(feishu_target='private_group', feishu_chat_id='oc_group',
+                                            previous_dm_chat_id='oc_owner')
+        self.group = dict(chat_type='private', chat_mode='group', external=False, chat_status='normal',
+                          owner_id_type='open_id', owner_id='ou_test', agent_count='0', bot_count='1', user_count='1')
+        self.members = dict(chat_id='oc_group', has_more=False, truncations=[], user_total=1, bot_total=1,
+                            users=[dict(member_id='ou_test')], bots=[dict(app_id='cli_owner')])
+
+    def group_runner(self, argv, **kwargs):
+        if argv[0] != 'lark-cli':
+            return AlertTests.runner(self, argv, **kwargs)
+        self.argv.append(argv)
+        if argv[1] == 'auth':
+            return subprocess.CompletedProcess(argv, 0, '{"appId":"cli_owner"}', '')
+        self.assertEqual(argv[argv.index('--as') + 1], 'bot')
+        if argv[2] == '+messages-mget':
+            data = {'messages': [self.message(chat_id='oc_group', content=self.event['message'])]}
+        else:
+            self.assertNotIn('--user-id', argv)
+            self.assertEqual(argv[argv.index('--chat-id') + 1], 'oc_group')
+            data = {'chats': self.group, '+chat-members-list': self.members,
+                    '+messages-send': dict(message_id='om_sent', chat_id='oc_group')}[argv[2]]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(dict(ok=True, identity='bot', data=data)), '')
+
+    def test_private_group_only_once_and_readback(self):
+        self.group_setup()
+        self.runner = self.group_runner
+        self.assertEqual(self.send(live=True)['channels']['feishu']['state'], 'SENT')
+        self.assertFalse(self.send(live=True)['external_send'])
+        result = alert.reconcile(self.event, self.config, self.root, self.runner, live=True)
+        self.assertEqual(result['channels']['feishu']['state'], 'VERIFIED_CONTENT')
+        self.assertEqual(sum('+messages-send' in a for a in self.argv), 1)
+
+    def test_group_validation_fails_closed(self):
+        for info, members in [({'external': True}, {}), ({'chat_type': 'public'}, {}),
+                              ({'owner_id': 'ou_other'}, {}), ({'agent_count': '1'}, {}),
+                              ({}, {'users': [{'member_id': 'ou_other'}]}), ({}, {'user_total': 2}),
+                              ({}, {'bots': [{'app_id': 'cli_other'}]}), ({}, {'has_more': True}),
+                              ({}, {'truncations': ['users']}), ({}, {'chat_id': 'oc_other'})]:
+            with self.subTest(info=info, members=members):
+                self.group_setup()
+                self.group.update(info)
+                self.members.update(members)
+                self.assertFalse(alert.private_group_verified(self.config['notifications'], self.group_runner))
+        self.assertFalse(any('+messages-send' in a for a in self.argv))
+        self.argv.clear()
+        self.group_setup()
+        self.members['users'].append({'member_id': 'ou_other'})
+        self.runner = self.group_runner
+        blocked = self.send(live=True)['channels']['feishu']
+        self.assertEqual(blocked['reason'], 'PRIVATE_GROUP_NOT_VERIFIED')
+        self.assertFalse(blocked['dispatch_started'])
+        for _ in range(alert.MAX_ATTEMPTS):
+            again = self.send(live=True)['channels']['feishu']
+            self.assertEqual((again['state'], again['attempt']), ('GROUP_CHECK_BLOCKED', 1))
+        self.assertFalse(any('+messages-send' in a for a in self.argv))
+        self.assertEqual(self.argv[0][0], 'osascript')
+        self.group_setup()
+        restored = self.send(live=True)['channels']['feishu']
+        self.assertEqual((restored['state'], restored['attempt']), ('SENT', 1))
+        self.assertEqual(sum('+messages-send' in a for a in self.argv), 1)
+
+    def test_group_preflight_unavailable_or_quiet_cannot_redirect(self):
+        self.group_setup()
+        cfg = self.config['notifications']
+        def timeout(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, 40)
+        self.assertFalse(alert.private_group_verified(cfg, timeout))
+        self.assertFalse(alert.private_group_verified(dict(cfg, feishu_app_id='cli_other'), self.group_runner))
+        self.argv.clear()
+        self.clock.now.return_value = self.clock.now.return_value.replace(hour=21)
+        self.runner = self.group_runner
+        self.assertEqual(self.send(live=True)['status'], 'QUIET_HOURS')
+        self.assertFalse(self.argv)
+
+    def test_old_dm_receipt_can_only_be_read_after_group_switch(self):
+        self.send(live=True)
+        self.group_setup()
+        self.argv.clear()
+        self.assertFalse(self.send(live=True)['external_send'])
+        self.assertFalse(self.argv)
+        def read(argv, **kwargs):
+            self.assertIn('+messages-mget', argv)
+            body = dict(ok=True, identity='bot', data=dict(messages=[self.message(content=self.event['message'])]))
+            return subprocess.CompletedProcess(argv, 0, json.dumps(body), '')
+        checked = alert.reconcile(self.event, self.config, self.root, read, live=True)['channels']['feishu']
+        self.assertEqual((checked['state'], checked['feishu_chat_id']), ('VERIFIED_CONTENT', 'oc_owner'))
+        self.config['notifications'].pop('feishu_target')
+        self.assertIsNotNone(alert.channel_config_error(self.config['notifications'], 'feishu'))
+
     def test_unconfigured_sample_is_disabled(self):
         self.config['destination'] = {'program_id': ''}
         self.config['notifications']['enabled'] = False

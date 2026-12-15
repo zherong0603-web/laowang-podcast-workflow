@@ -20,6 +20,12 @@ python3 media/tools/podcast_alert.py dispatch --event /path/to/event.json
 
 通知默认关闭。实际发送需在本机配置中启用 `notifications.enabled`，并在命令中显式指定 `--live`。飞书通道使用操作者自己的 `lark-cli`、机器人身份和收件人绑定（`owner_open_id`、`feishu_chat_id`、`feishu_app_id`）。晚检原表回读使用用户身份，读取 `review.base_token`、`review.table_id` 和 `review.base_url`。若账本记录显示请求结果未知，可用同一事件运行 `podcast_alert.py reconcile --event /path/to/event.json --live` 回读原回执。
 
+## 独立的飞书私群
+
+默认沿用原来的本人私信。要把新提醒发往专群，在本机私有配置的 `notifications` 中设置 `feishu_target` 为 `private_group`，将 `feishu_chat_id` 改为该群 ID。若有历史私信，将旧会话 ID 存为 `previous_dm_chat_id`，只供核对已有回执。保留本人和原机器人的身份配置。请勿将真实 ID 提交到仓库。
+
+使用 `python3 media/tools/podcast_alert.py check-group --live` 只读核验。允许发送的时段内，须确认登录应用匹配、群为内部私群、群主为本人、成员只有本人和指定机器人。仅在退出码为 0 且 `verified` 为真时，其他预约回执工具才可使用返回的 `chat_id`。群成员变化或读取失败时停止发送，保留原通知，待下次核实后再试。已提交或结果未知的消息只查原会话，不向新群重投。桌面提醒和独立的云端后备各自运行。
+
 ## macOS 桌面后备
 
 独立看守只读取检查心跳和系统通知记录。在最近一轮晚间检查过去十分钟后，若仍无有效心跳，启用的看守可通过原生助手申请一次桌面通知。账本记录发送结果不明时只按原请求 ID 回读。macOS 可确认通知已接收或出现在通知中心，横幅可见性和人工阅读状态仍需单独验证。
