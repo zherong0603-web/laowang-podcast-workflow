@@ -53,6 +53,19 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(self.send(), {'status': 'DISABLED', 'external_send': False})
         self.assertEqual(self.argv, [])
 
+    def test_afternoon_browser_retry_is_internal_but_checkpoint_still_delivers(self):
+        self.clock.now.return_value = self.clock.now.return_value.replace(hour=15)
+        self.event.update(release_date='2026-12-15', issue_code='NATIVE_BROWSER_UNAVAILABLE')
+        for checkpoint in ('owner_incident', '15:00'):
+            self.event.update(checkpoint=checkpoint)
+            self.assertEqual(self.send(live=True)['status'], 'INTERNAL_RETRY')
+        self.assertFalse(self.argv)
+        self.clock.now.return_value = self.clock.now.return_value.replace(hour=17)
+        self.event.update(checkpoint='17:00', issue_code='EVENING_RELEASE_NOT_CONFIRMED')
+        self.assertTrue(self.send(live=True)['external_send'])
+        self.assertFalse(self.send(live=True)['external_send'])
+        self.assertEqual(len(self.argv), 2)
+
     def test_dry_run_has_no_process_or_ledger_mutation(self):
         self.assertEqual(self.send()['status'], 'DRY_RUN')
         self.assertEqual(self.argv, [])

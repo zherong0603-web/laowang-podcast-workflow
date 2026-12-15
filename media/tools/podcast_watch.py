@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import tempfile
+from time import sleep
 import sqlite3
 import subprocess
 from datetime import datetime, time, timedelta, date
@@ -111,8 +112,13 @@ def cloud_stamp(root, prod, now, config):
     if not same_date(read()):
         daily.lark_read(['base', '+record-upsert'] + args +
                         ['--json', json.dumps({STAMP: now.isoformat(timespec='minutes')}, ensure_ascii=False)], root)
-        if not same_date(read()):
-            raise ValueError('CLOUD_CHECKPOINT_READBACK_PENDING')
+        # Base can briefly return the previous revision. Retry only the read.
+        for delay in (0, 2, 4):
+            if delay:
+                sleep(delay)
+            if same_date(read()):
+                return
+        raise ValueError('CLOUD_CHECKPOINT_READBACK_PENDING')
 
 
 def inspect(root, slot, now):
@@ -133,19 +139,18 @@ def inspect(root, slot, now):
 def event_for(result, slot, config):
     prod = result['checks']['next_day_production']
     program = config.get('destination', {}).get('program_title') or '播客'
-    title = f'《{program}》明早7点还没确认能播'
-    messages = []
-    if prod['status'] != 'LOCAL_EVIDENCE_PRESENT':
-        messages.append('完整稿音还没核齐。先查稿件和音频，缺什么补什么。')
-    if not result['fresh_native_receipt']:
-        messages.append('还没确认小宇宙约好了。先打开后台查有没有保存，查不到就说清卡在哪。')
-    if result.get('cloud_error'):
-        title = f'《{program}》已约上，飞书还没核实'
-        messages.append('小宇宙已保存明早7点的预约。先查飞书原表，有记录就确认，缺记录再补。')
-    text = ('计划播出时间为北京时间 ' + result['target'] + ' 07:00。' +
-            ''.join(messages) + '\n' + config['review']['base_url'])
+    # Feishu delivers only the body, so it must carry the booking result.
+    if result['fresh_native_receipt']:
+        title = f'《{program}》明早7点已约好'
+        text = '明早7点的播客已约好。'
+        text += '飞书记录还没核实。' if result.get('cloud_error') else '稿件和音频还没核齐。'
+    else:
+        title = f'《{program}》明早7点预约还没确认'
+        text = '明早7点的播客预约还没确认。'
+        text += '稿件和音频还没核齐。' if prod['status'] != 'LOCAL_EVIDENCE_PRESENT' else '可能无法准时播出。'
     return {'checkpoint': slot.strftime('%H:%M'), 'release_date': result['target'],
-            'issue_code': 'EVENING_RELEASE_NOT_CONFIRMED', 'title': title, 'message': text,
+            'issue_code': 'EVENING_ARCHIVE_PENDING' if result['fresh_native_receipt'] else 'EVENING_RELEASE_NOT_CONFIRMED',
+            'title': title, 'message': text,
             **{k: prod[k] for k in ('edition_id', 'base_record_id') if prod.get(k)}}
 
 
@@ -206,21 +211,32 @@ def check(root, slot, now, live, watchdog=False):
             result['status'] = 'RECOVERED_LATE'
     if not live:
         return result
+    prior = old
+    if not prior or prior.get('status') == 'MISSED_CHECKPOINT':
+        if slot.hour == 18:
+            prior = previous(root, slot.replace(hour=17))
+    event = None
     if result['status'] == 'NEEDS_ATTENTION':
         event = event_for(result, slot, config)
-    else:
-        with daily.read_db(root) as db:
-            incidents = db.execute('SELECT evidence FROM events WHERE event_type=? AND story_id LIKE ?',
-                                   (AUDIT, slot.date().isoformat() + '%'))
-            previously_failed = any(json.loads(row[0]).get('status') in
-                                    ('NEEDS_ATTENTION', 'MISSED_CHECKPOINT') for row in incidents)
-        event = None
-        if previously_failed:
-            # One recovery notice for the same original episode across evening checkpoints.
-            event = {'checkpoint': 'owner_incident', 'release_date': result['target'],
-                     'issue_code': 'RECOVERED_' + result['state']['remote_episode_id'].upper(),
-                     'title': '次晨预约已恢复', 'message': result['target'] + ' 07:00 的小宇宙预约已在原单集回读。'
-                     + config['review']['base_url']}
+        # Reuse the original outbox for an ongoing outage, including its per-channel receipts.
+        if (slot.hour == 18 and prior.get('status') == 'NEEDS_ATTENTION'
+                and prior.get('fresh_native_receipt') is False and not result['fresh_native_receipt']
+                and prior.get('target') == result['target']
+                and prior.get('checks', {}).get('next_day_production', {}).get('edition_id') in (None, event.get('edition_id'))
+                and prior.get('notification_checkpoint') == '17:00'):
+            event['checkpoint'] = '17:00'
+        result['notification_checkpoint'] = event['checkpoint']
+    elif (prior.get('recovery_pending') or
+          (prior.get('status') == 'NEEDS_ATTENTION' and prior.get('fresh_native_receipt') is False
+           and prior.get('target') == result['target']
+           and any(state in {'VERIFIED_CONTENT', 'SENT', 'REQUEST_ACCEPTED_NOT_PROVEN_VISIBLE',
+                             'RECORDED_IN_NOTIFICATION_CENTER_NOT_PROVEN_VISIBLE', 'DISPATCHED_NOT_PROVEN_VISIBLE'}
+                   for state in prior.get('notification', {}).values()))):
+        origin = prior.get('notification_checkpoint', slot.strftime('%H:%M'))
+        result['notification_checkpoint'] = origin
+        event = {'checkpoint': 'owner_incident', 'release_date': result['target'],
+                 'issue_code': 'RECOVERED_' + origin.replace(':', '') + '_' + result['state']['remote_episode_id'].upper(),
+                 'title': '播客预约已确认', 'message': '明早7点的播客已约好。'}
     desktop = None
     if event is not None:
         if config['notifications'].get('enabled'):
@@ -247,7 +263,7 @@ def check(root, slot, now, live, watchdog=False):
                                           result['notification'].get('desktop') not in {
                                               'RECORDED_IN_NOTIFICATION_CENTER_NOT_PROVEN_VISIBLE', 'DISABLED'})
     export_pulse(slot, now, result['status'], desktop)
-    if any(result.get(k) != old.get(k) for k in ('status', 'checks', 'state', 'notification', 'cloud_error', 'recovery_pending')):
+    if any(result.get(k) != old.get(k) for k in ('status', 'checks', 'state', 'notification', 'notification_checkpoint', 'cloud_error', 'recovery_pending')):
         record(root, slot, result)
     return result
 

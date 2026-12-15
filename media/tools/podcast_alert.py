@@ -421,6 +421,13 @@ def dispatch(event, config, root=ROOT, runner=subprocess.run, live=False, resume
     if not live:
         return {'status': 'DRY_RUN', 'external_send': False, 'event_key': fingerprint(event), 'event': event,
                 'channels': list(CHANNELS), 'config_errors': {c: e for c in CHANNELS if (e := channel_config_error(notifications, c))}}
+    # A temporary pre-audit outage belongs to the worker. The 17:00 check is independent.
+    now = datetime.now(TZ)
+    if (event['issue_code'] == 'NATIVE_BROWSER_UNAVAILABLE'
+            and event['checkpoint'] in ('15:00', 'owner_incident')
+            and 15 <= now.hour < 17
+            and (date.fromisoformat(event['release_date']) - now.date()).days == 1):
+        return {'status': 'INTERNAL_RETRY', 'external_send': False, 'event_key': fingerprint(event)}
     channels = {}
     external_send = False
     for channel in CHANNELS:
@@ -555,7 +562,7 @@ def main():
         kwargs = {'resume_permission': args.resume_permission} if args.command == 'dispatch' else {}
         result = operation(event, config, live=args.live, **kwargs)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0 if result['status'] in {'DRY_RUN', 'DISABLED', 'QUIET_HOURS', 'PARTIAL_QUIET_HOURS',
+        return 0 if result['status'] in {'DRY_RUN', 'DISABLED', 'INTERNAL_RETRY', 'QUIET_HOURS', 'PARTIAL_QUIET_HOURS',
                                          'DISPATCH_RECORDED_VISIBILITY_UNPROVEN'} else 2
     except (AlertError, ValueError, TypeError, KeyError, sqlite3.Error, OSError):
         print(json.dumps({'status': 'ALERT_BLOCKED_INVALID_EVENT_CONFIG_OR_LEDGER',

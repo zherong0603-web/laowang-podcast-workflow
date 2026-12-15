@@ -77,9 +77,16 @@ class EveningTests(unittest.TestCase):
         self.assertEqual(incident['release_date'], '2030-04-27')
         self.assertNotIn('base_record_id', incident)
         self.assertNotIn('edition_id', incident)
-        self.assertIn('稿音', incident['message'])
-        self.assertIn('还没确认小宇宙约好了', incident['message'])
-        self.assertNotIn('已保存', incident['message'])
+        self.assertEqual(incident['message'], '明早7点的播客预约还没确认。稿件和音频还没核齐。')
+
+    def test_unverified_booking_does_not_claim_failure(self):
+        result = {'target': '2030-04-27', 'checks': {'next_day_production': self.prod},
+                  'fresh_native_receipt': False}
+        incident = watch.event_for(result, self.slot, self.config)
+        self.assertIn('预约还没确认', incident['title'])
+        self.assertEqual(incident['message'], '明早7点的播客预约还没确认。可能无法准时播出。')
+        self.assertEqual(incident['issue_code'], 'EVENING_RELEASE_NOT_CONFIRMED')
+        self.assertEqual(incident['checkpoint'], '17:00')
 
     def test_confirmed_booking_with_failed_feishu_write_reports_booking_saved(self):
         with patch.object(watch.daily, 'schedule_state', return_value={}):
@@ -87,9 +94,16 @@ class EveningTests(unittest.TestCase):
         result['checks']['next_day_production']['status'] = 'LOCAL_EVIDENCE_PRESENT'
         result.update(fresh_native_receipt=True, cloud_error='readback pending')
         incident = watch.event_for(result, self.slot, self.config)
-        self.assertIn('已约上，飞书还没核实', incident['title'])
-        self.assertIn('已保存明早7点的预约', incident['message'])
-        self.assertNotIn('还没确认小宇宙约好了', incident['message'])
+        self.assertIn('已约好', incident['title'])
+        self.assertEqual(incident['message'], '明早7点的播客已约好。飞书记录还没核实。')
+
+    def test_verified_booking_does_not_become_missing_when_archive_needs_repair(self):
+        data = {'target': '2030-04-27', 'fresh_native_receipt': True,
+                'checks': {'next_day_production': {'status': 'INCOMPLETE'}}}
+        incident = watch.event_for(data, self.slot, self.config)
+        self.assertIn('已约好', incident['message'])
+        self.assertIn('稿件和音频还没核齐', incident['message'])
+        self.assertEqual(incident['issue_code'], 'EVENING_ARCHIVE_PENDING')
 
     def test_requires_same_release_and_actual_observation_after_checkpoint(self):
         self.assertTrue(watch.schedule_ok(self.state, self.prod, self.slot, self.now))
@@ -114,6 +128,41 @@ class EveningTests(unittest.TestCase):
                 argv = invocation.args[0]
                 self.assertEqual(argv[argv.index('--format') + 1], 'json')
 
+    def test_lagging_base_readback_does_not_repeat_write(self):
+        def reply(stamp):
+            return {'data': {'record_id_list': ['rec'], 'fields': ['版本', watch.STAMP],
+                             'data': [['edition', stamp]]}}
+        with patch.object(watch, 'sleep'), patch.object(watch.daily, 'lark_read', side_effect=[
+                reply(None), {}, reply(None), reply(None), reply(self.now.isoformat())]) as api:
+            watch.cloud_stamp(self.root, self.prod, self.now, self.config)
+        self.assertEqual([c.args[0][1] for c in api.call_args_list].count('+record-upsert'), 1)
+
+    def test_unresolved_evening_reuses_first_incident_but_new_loss_alerts(self):
+        with patch.object(watch.daily, 'publication_config', return_value=self.config), \
+             patch.object(watch.alerts, 'dispatch', return_value={'channels': {}}) as dispatch, \
+             patch.object(watch.alerts, 'reconcile', return_value={'channels': {}}), \
+             patch.object(watch, 'export_pulse'), patch.object(watch, 'inspect') as inspect:
+            for hour in (17, 18, 18):
+                point = self.slot.replace(hour=hour)
+                inspect.return_value = {'next_ok': False, 'state': {}, 'target': '2030-04-27',
+                                        'fresh_native_receipt': False, 'checks': {'next_day_production':
+                                        self.prod if hour == 18 else {'status': 'INCOMPLETE'}}}
+                watch.check(self.root, point, point, True)
+                self.assertEqual(dispatch.call_args.args[0]['checkpoint'], '17:00')
+            watch.record(self.root, point, {'status': 'VERIFIED'})
+            watch.check(self.root, point, point, True)
+            self.assertEqual(dispatch.call_args.args[0]['checkpoint'], '18:00')
+
+    def test_no_recovery_message_for_missed_check_or_archive_lag(self):
+        with patch.object(watch.daily, 'publication_config', return_value=self.config), \
+             patch.object(watch.alerts, 'dispatch') as dispatch, patch.object(watch, 'export_pulse'), \
+             patch.object(watch, 'inspect', return_value={'next_ok': True, 'state': self.state, 'target': '2030-04-27'}):
+            for status, fresh in [('MISSED_CHECKPOINT', False), ('NEEDS_ATTENTION', True)]:
+                watch.record(self.root, self.slot, {'status': status, 'fresh_native_receipt': fresh,
+                             'target': '2030-04-27', 'notification': {'feishu': 'VERIFIED_CONTENT'}})
+                watch.check(self.root, self.slot, self.now, True)
+            dispatch.assert_not_called()
+
     def test_cloud_timeout_does_not_suppress_alert(self):
         for hour in (18, 21):
             with self.subTest(hour=hour):
@@ -133,7 +182,39 @@ class EveningTests(unittest.TestCase):
              patch.object(watch, 'export_pulse'):
             report = watch.check(self.root, evening, now, live=True)
         self.assertEqual(report['status'], 'NEEDS_ATTENTION')
-        self.assertIn('已保存明早7点的预约', dispatch.call_args.args[0]['message'])
+        self.assertEqual(dispatch.call_args.args[0]['message'], '明早7点的播客已约好。飞书记录还没核实。')
+
+    def test_recovery_reports_booking_only(self):
+        watch.record(self.root, self.slot, {'status': 'NEEDS_ATTENTION', 'fresh_native_receipt': False,
+                                           'target': '2030-04-27', 'notification': {'feishu': 'VERIFIED_CONTENT'}})
+        data = {'next_ok': True, 'state': self.state, 'target': '2030-04-27'}
+        with patch.object(watch.daily, 'publication_config', return_value=self.config), \
+             patch.object(watch, 'inspect', return_value=data), \
+             patch.object(watch.alerts, 'dispatch', return_value={'channels': {}}) as dispatch, \
+             patch.object(watch.alerts, 'reconcile', return_value={'channels': {}}), \
+             patch.object(watch, 'export_pulse'):
+            watch.check(self.root, self.slot, self.now, live=True)
+        incident = dispatch.call_args.args[0]
+        self.assertEqual(incident['message'], '明早7点的播客已约好。')
+        self.assertEqual(incident['issue_code'], 'RECOVERED_1700_REMOTE')
+        self.assertEqual(incident['checkpoint'], 'owner_incident')
+
+    def test_recovered_episode_can_report_a_second_independent_recovery(self):
+        with patch.object(watch.daily, 'publication_config', return_value=self.config), \
+             patch.object(watch, 'cloud_stamp'), patch.object(watch, 'export_pulse'), \
+             patch.object(watch.alerts, 'dispatch', return_value={'channels': {}}) as dispatch, \
+             patch.object(watch.alerts, 'reconcile', return_value={'channels': {}}), \
+             patch.object(watch, 'inspect') as inspect:
+            for hour in (17, 18):
+                point = self.slot.replace(hour=hour)
+                watch.record(self.root, point, {'status': 'NEEDS_ATTENTION', 'fresh_native_receipt': False,
+                             'target': '2030-04-27', 'notification_checkpoint': point.strftime('%H:%M'),
+                             'notification': {'feishu': 'VERIFIED_CONTENT'}})
+                inspect.return_value = {'next_ok': True, 'checks': {'next_day_production': self.prod},
+                                        'state': dict(self.state, receipt_observed_at=point.isoformat()),
+                                        'target': '2030-04-27'}
+                watch.check(self.root, point, point, True)
+                self.assertEqual(dispatch.call_args.args[0]['issue_code'], f'RECOVERED_{hour}00_REMOTE')
 
     def test_unknown_desktop_pulse_names_original_request_only(self):
         watch.export_pulse(self.slot, self.now, 'NEEDS_ATTENTION',
