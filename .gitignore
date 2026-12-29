@@ -25,3 +25,4 @@
 
 !media/tools/editorial_memory.py
 !media/tools/test_editorial_memory.py
+!media/tools/audit_booking.py

@@ -1480,6 +1480,7 @@ def check_native_preflight(job, report, captured, target, root=ROOT):
                 not (regular.get('publication_status') == 'PUBLISHED' or
                      regular.get('publication_status') == 'SCHEDULED' and regular.get('receipt_verified'))):
             raise GateError('SPECIAL_REGULAR_SLOT_RECEIPT_REQUIRED')
+    seen = set()
     for episode in captured['episodes']:
         if (not isinstance(episode, dict) or not remote_episode_id(episode.get('url')) or
                 not isinstance(episode.get('title'), str) or not episode['title'].strip()):
@@ -1488,9 +1489,15 @@ def check_native_preflight(job, report, captured, target, root=ROOT):
             release_day = date.fromisoformat(episode['release_date'])
         except (TypeError, KeyError, ValueError):
             raise GateError('REMOTE_EPISODE_DATE_REQUIRES_ORIGINAL_LOOKUP') from None
-        regular = special and remote_episode_id(episode['url']) == special['regular_episode_id']
+        eid = remote_episode_id(episode['url'])
+        if eid in seen:
+            raise GateError('DUPLICATE_CREATOR_EPISODE_ID')
+        seen.add(eid)
+        regular = special and eid == special['regular_episode_id']
         if episode['title'].strip() == job['metadata']['title'] or (release_day.isoformat() == target[:10] and not regular):
             raise GateError('EXISTING_REMOTE_CANDIDATE_VERIFY_ORIGINAL_ONLY')
+    if not seen or type(captured.get('list_total')) is not int or len(seen) != captured['list_total']:
+        raise GateError('CREATOR_LIST_TOTAL_MISMATCH')
     if captured.get('agreement') == 'NOT_PRESENT':
         if any(captured.get(key) is not None for key in
                ('agreement_checked', 'agreement_url', 'agreement_article_sha256')):

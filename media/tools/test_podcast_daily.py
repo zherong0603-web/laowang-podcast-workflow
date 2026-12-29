@@ -1070,7 +1070,9 @@ class DailySafety(unittest.TestCase):
         self.release_at = d.release_times('2030-11-07')['release_at']
         self.creator = 'https://podcaster.xiaoyuzhoufm.com/podcast/' + d.PROGRAM_ID + '/episode'
         self.eid = '1' * 24
-        self.list_form = {'list_url': self.creator, 'list_complete': True, 'episodes': [],
+        self.list_form = {'list_url': self.creator, 'list_complete': True, 'list_total': 1,
+                          'episodes': [{'url': self.creator + '/' + 'a'*24 + '/stats',
+                                        'title': 'Prior', 'release_date': '2026-11-06'}],
                           'form_url': self.creator + '/create', 'form_title': self.pkg['title'],
                           'selected_release_at': self.release_at, 'create_clicked': False, 'agreement': 'NOT_PRESENT'}
         self.readback = {'page_url': self.creator + '/' + self.eid + '/edit',
@@ -1341,7 +1343,7 @@ class DailySafety(unittest.TestCase):
         d.dump(self.root / 'podcast_config.json', {'schedule': {'special_releases': {'extra': special}}})
         regular_target, extra_target = day + 'T07:00:00+08:00', day + 'T12:00:00+08:00'
         base = 'https://podcaster.xiaoyuzhoufm.com/podcast/' + d.PROGRAM_ID + '/episode'
-        form = {'list_url': base, 'form_url': base + '/create', 'list_complete': True, 'form_title': 'Extra',
+        form = {'list_url': base, 'form_url': base + '/create', 'list_complete': True, 'list_total': 1, 'form_title': 'Extra',
                 'selected_release_at': extra_target, 'create_clicked': False, 'agreement': 'NOT_PRESENT',
                 'episodes': [{'release_date': day, 'title': 'Regular', 'url': f'{base}/{regular_id}/stats'}]}
         job = {'job': identity, 'metadata': {'title': 'Extra'}}
@@ -1363,6 +1365,15 @@ class DailySafety(unittest.TestCase):
         (self.root / 'podcast_config.json').unlink()
         self.assertEqual(d.schedule_state(day, self.root)['remote_episode_id'], regular_id)
 
+    def test_full_list_required(self):
+        self.schedule_fixture()
+        one = self.list_form['episodes']
+        for count, rows in [(0,[]), (2,one), (True,one), (None,one), (2,one*2)]:
+            with self.subTest(total=count), self.assertRaises(d.GateError):
+                d.check_native_preflight(self.job, {}, dict(self.list_form, episodes=rows,
+                                         list_total=count), self.release_at, self.root)
+        d.check_native_preflight(self.job, {}, self.list_form, self.release_at, self.root)
+
     def test_preflight_denies_duplicate_foreign_date_pending_agreement_or_stale_read(self):
         self.schedule_fixture()
         same_slot = [{'url': self.creator + '/' + self.eid + '/edit', 'release_date': '2030-11-07', 'title': 'another cut'}]
@@ -1376,6 +1387,19 @@ class DailySafety(unittest.TestCase):
         with self.assertRaisesRegex(d.GateError, 'REFRESH'):
             d.reserve_schedule(self.manifest, path, self.root, self.check_at, self.fake_live_cli)
         self.assertEqual(d.schedule_state('2030-11-07', self.root)['status'], 'NO_LOCAL_SUBMISSION_FOUND')
+
+    def test_independent_booking_audit(self):
+        import audit_booking
+        self.schedule_fixture()
+        self.reserve_native()
+        with self.assertRaises(d.GateError):
+            audit_booking.audit(self.manifest,self.root)
+        self.record_native('SCHEDULED',self.check_at+timedelta(minutes=1))
+        self.assertEqual(audit_booking.audit(self.manifest,self.root)['attempts'],1)
+        with sqlite3.connect(self.root/'publication_ledger.sqlite3') as db:
+            db.execute("UPDATE publications SET approval_ref='different'")
+        with self.assertRaises(d.GateError):
+            audit_booking.audit(self.manifest,self.root)
 
     def test_disconnect_reconcile_saved_readback_only_and_later_observations(self):
         self.schedule_fixture()
